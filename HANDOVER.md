@@ -2,7 +2,7 @@
 
 > 项目：ArtStation 热门作品浏览工具 V0.1.0
 > 更新日期：2026-12-23
-> 对应代码：GitHub `main` 分支提交 `a548145`
+> 对应代码：GitHub `main` 分支提交 `2b2ad4a`（2026-12-23 推送）
 > 当前运行目录：`E:\WorkBuddyData\artstation-popular-browser`（由发布包解压，无 `.git`、无 `data\`）
 > 源码仓库：https://github.com/Ice-Ein/artstation-popular-browser （作者 Ice-Ein，MIT License）
 > 本地 Git 仓库（旧目录，保留完整历史）：`E:\WorkBuddyData\2026-12-23-08-51-23`
@@ -30,7 +30,7 @@
 | 后台运行 | Edge 以正常有头模式启动但窗口创建在屏幕外（`--window-position=-32000,-32000`）并 `SW_HIDE` 隐藏（不占任务栏）；仅在 Cloudflare 验证/登录验证码/手动登录页时自动恢复窗口置前。环境变量 `ARTSTATION_SHOW_BROWSER=1` 可强制显示窗口 |
 | 卸载 | `uninstall.bat`（`--yes` 仅清 `data\` 与 `__pycache__`；`--deps` 卸载 Python 包；`--all` 自删除整个程序目录） |
 | 发布包 | 排除 `data/`、`.git`、`.workbuddy-ai`、`__pycache__` 后打包（新增 `app/window_control.py`、`tests/test_hidden_login.py`、`docs/后台运行与内置登录调研.md`） |
-| 最新改动 | 后台隐藏运行 + 普通 Edge 窗口登录（推荐）/ 软件内自动填表登录（备用）+ 禁用后台翻译气泡（见 `docs/后台运行与内置登录调研.md`；基于 `a548145` 之后的本地修改，尚未提交 Git） |
+| 最新改动 | 后台隐藏运行 + 普通 Edge 窗口登录（推荐）/ 软件内自动填表登录（备用）+ 禁用后台翻译气泡（见 `docs/后台运行与内置登录调研.md`；已提交并推送 GitHub `main`：`2b2ad4a`） |
 
 ---
 
@@ -324,9 +324,10 @@ pw.chromium.launch_persistent_context(
   - `1a75fdd` Drop --no-sandbox flag; detect new Cloudflare challenge page; clarify Edge profile limitation
   - `07ed8f2` Fix ERR_CONNECTION_CLOSED misclassified as closed browser; reload challenge page on retry; add network error prompts
   - `a548145` Clarify login human verification (hCaptcha) and add reload-login-page action
-- 新目录 `E:\WorkBuddyData\artstation-popular-browser` 是发布包解压出来的**无 Git 副本**；要提交代码请回到旧目录 `E:\WorkBuddyData\2026-12-23-08-51-23`（有完整 `.git`），或重新 `git clone`。
-- 2026-12-23 本地新增（未提交 Git）：`app/window_control.py`、`tests/test_hidden_login.py`、`tests/test_clean_login.py`、`docs/后台运行与内置登录调研.md`，以及 `config.py` / `browser_worker.py` / `ui/dialogs.py` / `ui/main_window.py` / `ui/theme.py` / `README.md` / `HANDOVER.md` 的后台隐藏、普通 Edge 窗口登录与软件内登录改动。改动前源码备份在 `E:\WorkBuddyData\artstation-popular-browser-backup-20261223`。
-- 推送使用本机 Git Credential Manager 的凭据（临时 `http.extraHeader`，不落盘、不写进仓库）。没有配置凭据时先 `git credential fill` 或 `gh auth login`。
+  - `2b2ad4a` Run Edge hidden in background; add in-app login and clean-window login
+- 新目录 `E:\WorkBuddyData\artstation-popular-browser` 是发布包解压出来的**无 Git 副本**；要提交代码请回到旧目录 `E:\WorkBuddyData\2026-12-23-08-51-23`（有完整 `.git`，已同步到 `2b2ad4a`），或重新 `git clone`。
+- 2026-12-23 新增并已推送 `2b2ad4a`：`app/window_control.py`、`tests/test_hidden_login.py`、`tests/test_clean_login.py`、`docs/后台运行与内置登录调研.md`、`HANDOVER.md`，以及 `config.py` / `browser_worker.py` / `ui/dialogs.py` / `ui/main_window.py` / `ui/theme.py` / `README.md` / `docs/screenshots/*.jpg` 的后台隐藏、普通 Edge 窗口登录与软件内登录改动。改动前源码备份在 `E:\WorkBuddyData\artstation-popular-browser-backup-20261223`。
+- 推送：本机原先没有 `git`，已通过 `winget install Git.Git` 安装（`C:\Program Files\Git\cmd\git.exe`）；`git push` 时 Git Credential Manager 自动完成浏览器授权，凭据由 GCM 管理、不写入仓库或日志。新机器上可直接 `git clone` 后按提交历史继续。
 - `.gitignore` 已忽略 `data/`、`__pycache__/`、`*.pyc`、`.workbuddy-ai/`、`_probe/` 等；提交前用 `git status` 确认没有把 `data/`、账号密码、截图缓存提交进去。
 
 ---
