@@ -1,0 +1,1133 @@
+"""Edge 浏览器工作线程：登录会话、ArtStation 搜索/详情接口、图库图片抓取。
+
+所有 Playwright 调用都在这个 QThread 内完成，UI 线程只通过信号/任务队列交互。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import queue
+import threading
+import time
+import traceback
+from pathlib import Path
+from typing import Any, Optional
+
+from PySide6.QtCore import QThread, Signal
+from playwright.sync_api import sync_playwright
+
+from .cache import Cache
+from .config import (
+    API_MAX_PAGE_PRODUCT,
+    BASE_URL,
+    DATA_DIR,
+    DB_PATH,
+    DETAIL_CACHE_TTL_SECONDS,
+    DETAIL_MIN_INTERVAL,
+    HOME_URL,
+    IMAGE_CACHE_DIR,
+    LOGIN_URL,
+    SEARCH_CACHE_TTL_SECONDS,
+    SEARCH_MIN_INTERVAL,
+    SETTINGS_PATH,
+    image_cache_path,
+    profile_dir_for,
+)
+from .models import (
+    Project,
+    parse_project_detail,
+    parse_search_item,
+    parse_user_status,
+    search_date_range,
+    year_key_to_int,
+)
+
+log = logging.getLogger(__name__)
+
+
+class ApiError(Exception):
+    """统一的接口/浏览器错误，kind 用于 UI 决定提示方式。"""
+
+    def __init__(self, kind: str, message: str, status: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+        self.status = status
+
+
+CHALLENGE_MARKERS = (
+    "just a moment",
+    "cf-chl",
+    "challenge-platform",
+    "cf-mitigated",
+    "attention required",
+    "verify you are human",
+    "checking your browser",
+    "challenge validation",
+)
+
+
+def _looks_like_challenge(text: str) -> bool:
+    lower = (text or "").lower()
+    return any(marker in lower for marker in CHALLENGE_MARKERS)
+
+
+class BrowserWorker(QThread):
+    # 浏览器生命周期
+    browser_ready = Signal(dict)       # {browser, profile, blocked_kind, message}
+    browser_failed = Signal(str)
+
+    # 登录状态
+    login_changed = Signal(dict)       # parse_user_status 的结果
+    login_expired = Signal(dict)       # {message, previous}
+    login_action = Signal(dict)        # {action, ok, message, status?}
+
+    # 分页加载
+    page_progress = Signal(dict)       # {load_id, phase, done, total, message}
+    page_item = Signal(dict)           # {load_id, project}
+    page_loaded = Signal(dict)         # 完整结果
+    page_failed = Signal(dict)         # {load_id, kind, message, status, partial}
+
+    # 详情与图片
+    detail_ready = Signal(dict)        # {project}
+    detail_failed = Signal(dict)       # {hash_id, kind, message}
+    image_downloaded = Signal(dict)    # {url, path, ok, hash_id}
+    gallery_progress = Signal(dict)    # {hash_id, done, total}
+    gallery_ready = Signal(dict)       # {hash_id, downloaded, missing, total, cached, error_kind}
+
+    # 通用
+    notice = Signal(dict)              # {kind, message}
+    status = Signal(str)
+
+    def __init__(
+        self,
+        parent=None,
+        *,
+        channel: str = "msedge",
+        db_path: Path | str = DB_PATH,
+        settings_path: Path | str = SETTINGS_PATH,
+        search_interval: float = SEARCH_MIN_INTERVAL,
+        detail_interval: float = DETAIL_MIN_INTERVAL,
+        page_size: int = 24,
+    ) -> None:
+        super().__init__(parent)
+        self.channel = channel
+        self.db_path = Path(db_path)
+        self.settings_path = Path(settings_path)
+        self.search_interval = float(search_interval)
+        self.detail_interval = float(detail_interval)
+        self.page_size = int(page_size)
+
+        self._high: "queue.Queue[Optional[tuple[str, dict[str, Any]]]]" = queue.Queue()
+        self._low: "queue.Queue[Optional[tuple[str, dict[str, Any]]]]" = queue.Queue()
+        self._stop_event = threading.Event()
+        self._active_load_id: Optional[int] = None
+        self._lock = threading.Lock()
+
+        self._pw = None
+        self._context = None
+        self._page = None
+        self._cdp = None
+        self._login_page = None
+        self._cache: Optional[Cache] = None
+        self._settings: dict[str, Any] = {}
+        self._public_token: Optional[str] = None
+        self._last_search_start = 0.0
+        self._last_detail_start = 0.0
+        self._was_logged_in = False
+        self._expired_notified = False
+        self._current_channel = channel
+        self._profile_dir = profile_dir_for(channel)
+
+    # ------------------------------------------------------------------ 队列
+    def submit(self, kind: str, **payload: Any) -> None:
+        self._high.put((kind, payload))
+
+    def submit_low(self, kind: str, **payload: Any) -> None:
+        self._low.put((kind, payload))
+
+    def submit_load(self, load_id: int, **payload: Any) -> None:
+        """提交分页加载任务，并让此前尚未完成的分页任务失效。"""
+        with self._lock:
+            self._active_load_id = int(load_id)
+        self._high.put(("load_page", {"load_id": int(load_id), **payload}))
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._high.put(None)
+        self._low.put(None)
+
+    def _is_active_load(self, load_id: int) -> bool:
+        with self._lock:
+            return self._active_load_id == load_id
+
+    # ------------------------------------------------------------------ 设置
+    def _read_settings(self) -> dict[str, Any]:
+        try:
+            if self.settings_path.exists():
+                data = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            log.warning("读取设置失败", exc_info=True)
+        return {}
+
+    def _write_settings(self) -> None:
+        try:
+            self.settings_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.settings_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._settings, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.settings_path)
+        except Exception:
+            log.warning("写入设置失败", exc_info=True)
+
+    # ------------------------------------------------------------------ 线程入口
+    def run(self) -> None:  # noqa: C901
+        try:
+            self._cache = Cache(self.db_path)
+            self._settings = self._read_settings()
+            blocked_kind = None
+            blocked_message = ""
+            try:
+                ready = self._launch_browser()
+            except Exception as exc:
+                log.error("启动浏览器失败: %s", exc, exc_info=True)
+                self.browser_failed.emit(str(exc))
+                return
+            if not ready:
+                blocked_kind = "challenge"
+                blocked_message = "ArtStation 返回了人机验证页面。请在 Edge 窗口中完成验证后重试。"
+            self.browser_ready.emit(
+                {
+                    "browser": "Microsoft Edge" if self._current_channel == "msedge" else "Google Chrome（备用）",
+                    "channel": self._current_channel,
+                    "profile": str(self._profile_dir),
+                    "blocked_kind": blocked_kind,
+                    "message": blocked_message,
+                }
+            )
+            if ready:
+                try:
+                    self._check_login_internal(initial=True, emit=True)
+                except ApiError as exc:
+                    log.warning("初始登录状态检测失败: %s", exc.message)
+            self._loop()
+        except Exception as exc:  # pragma: no cover - 兜底保护
+            log.error("工作线程异常: %s", exc, exc_info=True)
+            self.browser_failed.emit(f"工作线程异常：{exc}")
+        finally:
+            self._cleanup()
+
+    def _loop(self) -> None:
+        while not self._stop_event.is_set():
+            job: Optional[tuple[str, dict[str, Any]]] = None
+            try:
+                job = self._high.get_nowait()
+            except queue.Empty:
+                try:
+                    job = self._low.get(timeout=0.15)
+                except queue.Empty:
+                    continue
+            if job is None:
+                break
+            kind, payload = job
+            if kind == "load_page" and not self._is_active_load(int(payload.get("load_id", -1))):
+                # 已被更新的分页请求取代
+                continue
+            try:
+                self._dispatch(kind, payload)
+            except ApiError as exc:
+                self._handle_api_error(kind, payload, exc)
+            except Exception as exc:  # pragma: no cover - 兜底保护
+                log.error("处理任务 %s 失败: %s", kind, exc, exc_info=True)
+                self._handle_unexpected_error(kind, payload, exc)
+
+    def _dispatch(self, kind: str, payload: dict[str, Any]) -> None:
+        if kind == "load_page":
+            self._job_load_page(payload)
+        elif kind == "check_login":
+            self._job_check_login(payload)
+        elif kind == "open_login":
+            self._job_open_login(payload)
+        elif kind == "logout":
+            self._job_logout(payload)
+        elif kind == "retry_ready":
+            self._job_retry_ready(payload)
+        elif kind == "load_detail":
+            self._job_load_detail(payload)
+        elif kind == "download_gallery":
+            self._job_download_gallery(payload)
+        elif kind == "shutdown":
+            self._stop_event.set()
+        else:
+            log.warning("未知任务类型: %s", kind)
+
+    def _handle_api_error(self, kind: str, payload: dict[str, Any], exc: ApiError) -> None:
+        log.warning("任务 %s 遇到接口错误 [%s]: %s", kind, exc.kind, exc.message)
+        if kind == "load_page":
+            self.page_failed.emit(
+                {
+                    "load_id": payload.get("load_id"),
+                    "kind": exc.kind,
+                    "message": exc.message,
+                    "status": exc.status,
+                    "partial": [],
+                }
+            )
+        elif kind == "check_login":
+            self.login_action.emit({"action": "check_login", "ok": False, "message": exc.message})
+            self.notice.emit({"kind": exc.kind, "message": exc.message})
+        elif kind == "open_login":
+            self.login_action.emit({"action": "open_login", "ok": False, "message": exc.message})
+        elif kind == "logout":
+            self.login_action.emit({"action": "logout", "ok": False, "message": exc.message})
+        elif kind == "retry_ready":
+            self.browser_ready.emit(
+                {
+                    "browser": "Microsoft Edge" if self._current_channel == "msedge" else "Google Chrome（备用）",
+                    "channel": self._current_channel,
+                    "profile": str(self._profile_dir),
+                    "blocked_kind": exc.kind,
+                    "message": exc.message,
+                }
+            )
+        elif kind == "load_detail":
+            self.detail_failed.emit(
+                {"hash_id": payload.get("hash_id"), "kind": exc.kind, "message": exc.message}
+            )
+        elif kind == "download_gallery":
+            urls = list(payload.get("urls") or [])
+            self.gallery_ready.emit(
+                {
+                    "hash_id": payload.get("hash_id"),
+                    "downloaded": 0,
+                    "missing": urls,
+                    "total": len(urls),
+                    "cached": 0,
+                    "error_kind": exc.kind,
+                    "message": exc.message,
+                }
+            )
+        else:
+            self.notice.emit({"kind": exc.kind, "message": exc.message})
+
+    def _handle_unexpected_error(self, kind: str, payload: dict[str, Any], exc: Exception) -> None:
+        message = f"发生未预期错误：{exc}"
+        if kind == "load_page":
+            self.page_failed.emit(
+                {
+                    "load_id": payload.get("load_id"),
+                    "kind": "browser",
+                    "message": message,
+                    "status": None,
+                    "partial": [],
+                }
+            )
+        elif kind in ("check_login", "open_login", "logout"):
+            self.login_action.emit({"action": kind, "ok": False, "message": message})
+        elif kind == "retry_ready":
+            self.browser_failed.emit(message)
+        elif kind == "load_detail":
+            self.detail_failed.emit({"hash_id": payload.get("hash_id"), "kind": "browser", "message": message})
+        elif kind == "download_gallery":
+            urls = list(payload.get("urls") or [])
+            self.gallery_ready.emit(
+                {
+                    "hash_id": payload.get("hash_id"),
+                    "downloaded": 0,
+                    "missing": urls,
+                    "total": len(urls),
+                    "cached": 0,
+                    "error_kind": "browser",
+                    "message": message,
+                }
+            )
+        else:
+            self.notice.emit({"kind": "browser", "message": message})
+
+    # ------------------------------------------------------------------ 浏览器启动/清理
+    def _launch_browser(self) -> bool:
+        channels = [self.channel]
+        if self.channel == "msedge":
+            channels.append("chrome")
+        errors: list[str] = []
+        for channel in channels:
+            profile = profile_dir_for(channel)
+            profile.mkdir(parents=True, exist_ok=True)
+            pw = None
+            try:
+                pw = sync_playwright().start()
+                context = pw.chromium.launch_persistent_context(
+                    user_data_dir=str(profile),
+                    channel=channel,
+                    headless=False,
+                    viewport={"width": 1440, "height": 900},
+                    locale="en-US",
+                    args=["--window-size=1380,920"],
+                )
+                self._pw = pw
+                self._context = context
+                self._current_channel = channel
+                self._profile_dir = profile
+                pages = list(context.pages)
+                self._page = pages[0] if pages else context.new_page()
+                for extra in pages[1:]:
+                    try:
+                        extra.close()
+                    except Exception:
+                        pass
+                self._page.set_default_timeout(30000)
+                self._login_page = None
+                try:
+                    self._cdp = context.new_cdp_session(self._page)
+                    self._cdp.send("Network.enable")
+                    self._cdp.send("Network.setCacheDisabled", {"cacheDisabled": True})
+                except Exception:
+                    self._cdp = None
+                    log.warning("无法启用 CDP 缓存禁用，图库图片仍会尝试加载", exc_info=True)
+                break
+            except Exception as exc:
+                errors.append(f"{channel}: {exc}")
+                try:
+                    if pw is not None:
+                        pw.stop()
+                except Exception:
+                    pass
+                self._pw = None
+                self._context = None
+                self._page = None
+                log.warning("浏览器通道 %s 启动失败: %s", channel, exc)
+        if self._context is None:
+            raise RuntimeError("无法启动 Microsoft Edge（或备用 Chrome）。请确认已安装 Edge，且没有其他程序占用应用专用配置目录。\n" + "\n".join(errors[-2:]))
+        return self._goto_home()
+
+    def _cleanup(self) -> None:
+        try:
+            if self._login_page is not None and not self._login_page.is_closed():
+                self._login_page.close()
+        except Exception:
+            pass
+        self._login_page = None
+        try:
+            if self._cdp is not None:
+                self._cdp.detach()
+        except Exception:
+            pass
+        self._cdp = None
+        try:
+            if self._context is not None:
+                self._context.close()
+        except Exception:
+            log.warning("关闭浏览器上下文失败", exc_info=True)
+        self._context = None
+        self._page = None
+        try:
+            if self._pw is not None:
+                self._pw.stop()
+        except Exception:
+            log.warning("停止 Playwright 失败", exc_info=True)
+        self._pw = None
+        try:
+            if self._cache is not None:
+                self._cache.close()
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ 页面就绪/挑战检测
+    def _page_state(self) -> tuple[str, str]:
+        try:
+            title = self._page.title() or ""
+        except Exception:
+            title = ""
+        try:
+            body = self._page.locator("body").inner_text(timeout=1500)[:600]
+        except Exception:
+            body = ""
+        return title, body
+
+    def _page_ready(self) -> bool:
+        if self._page is None:
+            return False
+        try:
+            url = self._page.url or ""
+        except Exception:
+            return False
+        if not url.startswith(BASE_URL):
+            return False
+        title, body = self._page_state()
+        lower_title = title.lower()
+        if "just a moment" in lower_title or "attention required" in lower_title:
+            return False
+        if _looks_like_challenge(body) and "artstation" not in lower_title:
+            return False
+        return "artstation" in lower_title or "artstation" in body.lower()
+
+    def _goto_home(self) -> bool:
+        """打开 ArtStation 首页；如遇 Cloudflare 验证，仅等待用户完成，不尝试绕过。"""
+        if self._page is None:
+            return False
+        try:
+            self._page.goto(HOME_URL, wait_until="domcontentloaded", timeout=45000)
+        except Exception as exc:
+            log.warning("打开 ArtStation 首页异常: %s", exc)
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            if self._stop_event.is_set():
+                return False
+            if self._page_ready():
+                return True
+            time.sleep(1.5)
+        return self._page_ready()
+
+    def _ensure_ready(self) -> None:
+        if self._page_ready():
+            return
+        if not self._goto_home():
+            raise ApiError(
+                "challenge",
+                "ArtStation 返回了人机验证或访问限制页面。已暂停操作，不会尝试绕过；请在 Edge 窗口中完成验证后重试。",
+                403,
+            )
+
+    # ------------------------------------------------------------------ 接口请求
+    def _throttle(self, kind: str) -> None:
+        interval = self.search_interval if kind == "search" else self.detail_interval
+        last = self._last_search_start if kind == "search" else self._last_detail_start
+        now = time.monotonic()
+        wait = interval - (now - last)
+        if wait > 0:
+            time.sleep(wait)
+        current = time.monotonic()
+        if kind == "search":
+            self._last_search_start = current
+        else:
+            self._last_detail_start = current
+
+    def _fetch_raw(self, method: str, path: str, body: Any = None, headers: Optional[dict[str, str]] = None) -> dict[str, Any]:
+        if self._page is None:
+            raise ApiError("browser", "浏览器页面尚未就绪。")
+        js = """
+        async ({url, method, body, headers}) => {
+          try {
+            const opt = {method: method, credentials: 'include', headers: headers || {}};
+            if (body !== null && body !== undefined) {
+              opt.headers['Content-Type'] = 'application/json';
+              opt.body = JSON.stringify(body);
+            }
+            const r = await fetch(url, opt);
+            const text = await r.text();
+            return {status: r.status, text: text, url: r.url || ''};
+          } catch (e) {
+            return {status: -1, text: String(e), url: ''};
+          }
+        }
+        """
+        try:
+            result = self._page.evaluate(
+                js, {"url": path, "method": method, "body": body, "headers": headers or {}}
+            )
+        except Exception as exc:
+            raise ApiError("browser", f"浏览器内请求失败：{exc}") from exc
+        if not isinstance(result, dict):
+            raise ApiError("browser", "浏览器返回了无法识别的结果。")
+        return result
+
+    def _parse_response(self, res: dict[str, Any], what: str) -> Any:
+        status = int(res.get("status", -1))
+        text = str(res.get("text") or "")
+        if status == -1:
+            raise ApiError("browser", f"{what}失败：{text[:200]}")
+        if status == 200:
+            try:
+                return json.loads(text)
+            except Exception as exc:
+                raise ApiError("api", f"{what}返回的内容不是有效 JSON。") from exc
+        if status == 412:
+            raise ApiError("csrf", "ArtStation 校验令牌已失效，请重试。", status)
+        if status == 401:
+            raise ApiError("auth", "ArtStation 要求重新登录（HTTP 401）。", status)
+        if status == 403:
+            if _looks_like_challenge(text):
+                raise ApiError(
+                    "challenge",
+                    "ArtStation 返回了人机验证（HTTP 403）。已暂停，不会尝试绕过；请在 Edge 窗口完成验证后重试。",
+                    status,
+                )
+            raise ApiError("forbidden", "ArtStation 拒绝了本次请求（HTTP 403）。已暂停，请稍后重试。", status)
+        if status == 429:
+            raise ApiError(
+                "rate_limit",
+                "ArtStation 提示请求过于频繁（HTTP 429）。已暂停加载，不会自动重试；请等待几分钟后再试。",
+                status,
+            )
+        # 其他 4xx/5xx：尽量读取接口 message
+        message = ""
+        code = ""
+        try:
+            data = json.loads(text)
+            if isinstance(data, dict):
+                message = str(data.get("message") or data.get("error") or data.get("data") or "")
+                code = str(data.get("code") or "")
+        except Exception:
+            message = text[:160]
+        if code == "page" or "product of page" in message:
+            raise ApiError(
+                "api_limit",
+                "已达到 ArtStation 搜索接口的分页上限（page × per_page ≤ 10000）。",
+                status,
+            )
+        if status == 404:
+            raise ApiError("not_found", f"{what}不存在或已被删除（HTTP 404）。", status)
+        if status >= 500:
+            raise ApiError("api", f"ArtStation 服务暂时不可用（HTTP {status}）。{message}", status)
+        raise ApiError("api", f"{what}失败（HTTP {status}）。{message}", status)
+
+    def _get_public_token(self, force: bool = False) -> str:
+        if self._public_token and not force:
+            return self._public_token
+        res = self._fetch_raw(
+            "POST",
+            "/api/v2/csrf_protection/token.json",
+            body={"create_csrf_token_request": "true"},
+            headers={"Accept": "application/json"},
+        )
+        data = self._parse_response(res, "获取公开校验令牌")
+        token = data.get("public_csrf_token") if isinstance(data, dict) else None
+        if not token:
+            raise ApiError("api", "未能从 ArtStation 获取公开校验令牌。")
+        self._public_token = str(token)
+        return self._public_token
+
+    def _search_projects(self, year_key: str, page: int, per_page: int) -> dict[str, Any]:
+        self._ensure_ready()
+        self._throttle("search")
+        year = year_key_to_int(year_key)
+        body = {
+            "query": "",
+            "page": int(page),
+            "per_page": int(per_page),
+            "sorting": "likes",
+            "pro_first": "0",
+            "filters": [
+                {
+                    "field": "published_at",
+                    "method": "date_range",
+                    "value": search_date_range(year),
+                }
+            ],
+            "additional_fields": [],
+        }
+        last_error: Optional[ApiError] = None
+        for attempt in range(2):
+            token = self._get_public_token(force=attempt > 0)
+            res = self._fetch_raw(
+                "POST",
+                "/api/v2/search/projects.json",
+                body=body,
+                headers={"Accept": "application/json", "public-csrf-token": token},
+            )
+            try:
+                data = self._parse_response(res, "搜索作品")
+            except ApiError as exc:
+                if exc.kind == "csrf" and attempt == 0:
+                    last_error = exc
+                    continue
+                raise
+            if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                raise ApiError("api", "搜索接口返回的数据结构不符合预期。")
+            return data
+        raise last_error or ApiError("csrf", "ArtStation 校验令牌已失效，请重试。")
+
+    def _fetch_project_detail(self, hash_id: str) -> dict[str, Any]:
+        self._ensure_ready()
+        self._throttle("detail")
+        res = self._fetch_raw(
+            "GET",
+            f"/projects/{hash_id}.json",
+            headers={"Accept": "application/json"},
+        )
+        data = self._parse_response(res, "获取作品详情")
+        if not isinstance(data, dict) or not data.get("id"):
+            raise ApiError("api", "作品详情数据结构不符合预期。")
+        return data
+
+    # ------------------------------------------------------------------ 登录
+    def _close_login_page(self) -> None:
+        try:
+            if self._login_page is not None and not self._login_page.is_closed():
+                self._login_page.close()
+        except Exception:
+            pass
+        self._login_page = None
+
+    def _check_login_internal(self, initial: bool = False, emit: bool = True) -> dict[str, Any]:
+        self._ensure_ready()
+        res = self._fetch_raw("GET", "/api/v2/auth/user_data.json", headers={"Accept": "application/json"})
+        data = self._parse_response(res, "检测登录状态")
+        status = parse_user_status(data)
+        if status["logged_in"]:
+            self._was_logged_in = True
+            self._expired_notified = False
+            self._settings["last_login"] = {
+                "id": status.get("id"),
+                "username": status.get("username"),
+                "full_name": status.get("full_name"),
+                "display_name": status.get("display_name"),
+            }
+            self._write_settings()
+            self._close_login_page()
+            if emit:
+                self.login_changed.emit(status)
+            return status
+
+        # 游客状态
+        previous = self._settings.get("last_login") if initial else None
+        was_logged_in = self._was_logged_in or bool(previous)
+        self._was_logged_in = False
+        if emit:
+            self.login_changed.emit(status)
+        if was_logged_in and not self._expired_notified:
+            self._expired_notified = True
+            self._settings.pop("last_login", None)
+            self._write_settings()
+            if emit:
+                self.login_expired.emit(
+                    {
+                        "message": "登录状态已失效，请重新登录。公共作品数据仍可以游客模式浏览。",
+                        "previous": previous or {},
+                    }
+                )
+        return status
+
+    def _job_check_login(self, payload: dict[str, Any]) -> None:
+        try:
+            status = self._check_login_internal(initial=False, emit=True)
+            self.login_action.emit({"action": "check_login", "ok": True, "status": status, "message": ""})
+        except ApiError as exc:
+            self.login_action.emit({"action": "check_login", "ok": False, "message": exc.message})
+            if exc.kind in ("challenge", "rate_limit", "forbidden", "browser"):
+                self.notice.emit({"kind": exc.kind, "message": exc.message})
+
+    def _job_open_login(self, payload: dict[str, Any]) -> None:
+        try:
+            if self._context is None:
+                raise ApiError("browser", "浏览器尚未启动。")
+            if self._login_page is None or self._login_page.is_closed():
+                self._login_page = self._context.new_page()
+                self._login_page.set_default_timeout(45000)
+                self._login_page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
+            else:
+                self._login_page.bring_to_front()
+            self.login_action.emit(
+                {
+                    "action": "open_login",
+                    "ok": True,
+                    "message": "已在 Edge 中打开 ArtStation 登录页。请在 Edge 里手动完成登录，然后点击“检测登录状态”。",
+                }
+            )
+        except Exception as exc:
+            self._close_login_page()
+            self.login_action.emit(
+                {
+                    "action": "open_login",
+                    "ok": False,
+                    "message": f"打开登录页失败：{exc}",
+                }
+            )
+
+    def _job_logout(self, payload: dict[str, Any]) -> None:
+        try:
+            if self._context is None:
+                raise ApiError("browser", "浏览器尚未启动。")
+            self._context.clear_cookies()
+            self._settings.pop("last_login", None)
+            self._write_settings()
+            self._was_logged_in = False
+            self._expired_notified = True
+            self._close_login_page()
+            self._public_token = None
+            ready = self._goto_home()
+            if ready:
+                try:
+                    self._check_login_internal(initial=False, emit=True)
+                except ApiError:
+                    self.login_changed.emit(parse_user_status(None))
+            else:
+                self.login_changed.emit(parse_user_status(None))
+            self.login_action.emit(
+                {
+                    "action": "logout",
+                    "ok": True,
+                    "message": "已清除应用专用 Edge 配置中的登录会话。",
+                }
+            )
+        except Exception as exc:
+            self.login_action.emit({"action": "logout", "ok": False, "message": f"退出登录失败：{exc}"})
+
+    def _job_retry_ready(self, payload: dict[str, Any]) -> None:
+        ready = self._goto_home()
+        blocked_kind = None if ready else "challenge"
+        message = "" if ready else "仍检测到人机验证页面。请先在 Edge 窗口中完成验证，再重试。"
+        self.browser_ready.emit(
+            {
+                "browser": "Microsoft Edge" if self._current_channel == "msedge" else "Google Chrome（备用）",
+                "channel": self._current_channel,
+                "profile": str(self._profile_dir),
+                "blocked_kind": blocked_kind,
+                "message": message,
+            }
+        )
+        if ready:
+            try:
+                self._check_login_internal(initial=False, emit=True)
+            except ApiError as exc:
+                log.warning("重试后就绪但登录检测失败: %s", exc.message)
+
+    # ------------------------------------------------------------------ 分页加载
+    def _job_load_page(self, payload: dict[str, Any]) -> None:
+        load_id = int(payload.get("load_id", -1))
+        year_key = str(payload.get("year_key", "all"))
+        page = int(payload.get("page", 1))
+        per_page = int(payload.get("per_page", self.page_size))
+        refresh = bool(payload.get("refresh", False))
+        started = time.time()
+        assert self._cache is not None
+
+        if not self._is_active_load(load_id):
+            return
+
+        try:
+            self._ensure_ready()
+            # 每次加载前检查登录状态，以便发现会话失效。
+            try:
+                self._check_login_internal(initial=False, emit=True)
+            except ApiError as exc:
+                if exc.kind in ("challenge", "rate_limit", "forbidden", "browser"):
+                    raise
+                log.warning("加载前登录检测失败（继续以公共接口加载）: %s", exc.message)
+
+            if refresh:
+                self._cache.clear_search_pages(year_key)
+
+            from_cache = False
+            cached_page = None
+            if not refresh:
+                cached_page = self._cache.get_search_page(
+                    year_key, page, per_page, max_age=SEARCH_CACHE_TTL_SECONDS
+                )
+            if cached_page is not None:
+                raw_items = list(cached_page.get("items") or [])
+                total_count = cached_page.get("total_count")
+                from_cache = True
+            else:
+                self.page_progress.emit(
+                    {
+                        "load_id": load_id,
+                        "phase": "search",
+                        "done": 0,
+                        "total": 0,
+                        "message": f"正在请求 ArtStation 搜索（第 {page} 页）…",
+                    }
+                )
+                data = self._search_projects(year_key, page, per_page)
+                raw_items = list(data.get("data") or [])
+                total_count = data.get("total_count")
+                self._cache.save_search_page(year_key, page, per_page, total_count, raw_items)
+
+            if not self._is_active_load(load_id):
+                return
+
+            year = year_key_to_int(year_key)
+            items: list[dict[str, Any]] = []
+            seen_in_page: set[int] = set()
+            filtered_count = 0
+            failed_count = 0
+            total_raw = len(raw_items)
+            max_pages = API_MAX_PAGE_PRODUCT // per_page if per_page > 0 else 0
+            api_limit_reached = page >= max_pages
+
+            for idx, raw in enumerate(raw_items):
+                if not self._is_active_load(load_id):
+                    return
+                if not isinstance(raw, dict):
+                    continue
+                if raw.get("is_adult_content") or raw.get("hide_as_adult"):
+                    filtered_count += 1
+                    continue
+                base = parse_search_item(raw)
+                if not base.id or not base.hash_id or base.id in seen_in_page:
+                    continue
+                seen_in_page.add(base.id)
+
+                cached_project = None
+                if not refresh:
+                    cached_project = self._cache.get_project(base.id, max_age=DETAIL_CACHE_TTL_SECONDS)
+                if cached_project is not None:
+                    project = cached_project
+                    if base.cover_url:
+                        project.cover_url = base.cover_url
+                    if base.title and base.title != "未知":
+                        project.title = base.title
+                    if base.author_name and base.author_name != "未知":
+                        project.author_name = base.author_name
+                    project.author_username = project.author_username or base.author_username
+                    project.url = project.url or base.url
+                else:
+                    self.page_progress.emit(
+                        {
+                            "load_id": load_id,
+                            "phase": "detail",
+                            "done": idx,
+                            "total": total_raw,
+                            "message": f"正在获取作品详情 {idx + 1}/{total_raw}…",
+                        }
+                    )
+                    try:
+                        raw_detail = self._fetch_project_detail(base.hash_id)
+                    except ApiError as exc:
+                        if exc.kind in ("challenge", "rate_limit", "auth", "forbidden", "browser"):
+                            self.page_failed.emit(
+                                {
+                                    "load_id": load_id,
+                                    "kind": exc.kind,
+                                    "message": exc.message,
+                                    "status": exc.status,
+                                    "partial": items,
+                                    "page": page,
+                                    "year_key": year_key,
+                                }
+                            )
+                            return
+                        failed_count += 1
+                        log.warning("跳过作品 %s：%s", base.hash_id, exc.message)
+                        continue
+                    project = parse_project_detail(raw_detail, base)
+                    self._cache.save_project(project)
+
+                if year is not None and project.published_year != year:
+                    filtered_count += 1
+                    continue
+
+                item_dict = project.to_dict()
+                items.append(item_dict)
+                self.page_item.emit({"load_id": load_id, "project": item_dict})
+
+            if not self._is_active_load(load_id):
+                return
+
+            has_more = bool(
+                raw_items
+                and len(raw_items) >= per_page
+                and (total_count is None or page * per_page < int(total_count))
+                and not api_limit_reached
+            )
+            if page >= max_pages:
+                api_limit_reached = True
+            elapsed = time.time() - started
+            self.page_loaded.emit(
+                {
+                    "load_id": load_id,
+                    "year_key": year_key,
+                    "page": page,
+                    "per_page": per_page,
+                    "items": items,
+                    "total_count": int(total_count) if total_count is not None else None,
+                    "has_more": has_more,
+                    "api_limit_reached": api_limit_reached,
+                    "from_cache": from_cache,
+                    "raw_count": total_raw,
+                    "filtered_count": filtered_count,
+                    "failed_count": failed_count,
+                    "elapsed": elapsed,
+                    "cancelled": False,
+                    "cache_stats": self._cache.stats(),
+                }
+            )
+        except ApiError as exc:
+            self.page_failed.emit(
+                {
+                    "load_id": load_id,
+                    "kind": exc.kind,
+                    "message": exc.message,
+                    "status": exc.status,
+                    "partial": [],
+                    "page": page,
+                    "year_key": year_key,
+                }
+            )
+
+    # ------------------------------------------------------------------ 详情
+    def _job_load_detail(self, payload: dict[str, Any]) -> None:
+        hash_id = str(payload.get("hash_id") or "")
+        base_data = payload.get("project")
+        base = Project.from_dict(base_data) if isinstance(base_data, dict) else None
+        assert self._cache is not None
+        cached = self._cache.get_project(base.id, max_age=DETAIL_CACHE_TTL_SECONDS) if base else None
+        if cached is not None:
+            self.detail_ready.emit({"project": cached.to_dict()})
+            return
+        raw = self._fetch_project_detail(hash_id)
+        project = parse_project_detail(raw, base)
+        self._cache.save_project(project)
+        self.detail_ready.emit({"project": project.to_dict()})
+
+    # ------------------------------------------------------------------ 图库图片
+    def _job_download_gallery(self, payload: dict[str, Any]) -> None:
+        hash_id = str(payload.get("hash_id") or "")
+        artwork_url = str(payload.get("artwork_url") or "")
+        urls = [str(u) for u in (payload.get("urls") or []) if u]
+        unique_urls: list[str] = []
+        for u in urls:
+            if u not in unique_urls:
+                unique_urls.append(u)
+
+        cached = 0
+        missing: list[str] = []
+        for u in unique_urls:
+            if image_cache_path(u).exists() and image_cache_path(u).stat().st_size > 100:
+                cached += 1
+            else:
+                missing.append(u)
+
+        if not missing:
+            self.gallery_ready.emit(
+                {
+                    "hash_id": hash_id,
+                    "downloaded": 0,
+                    "missing": [],
+                    "total": len(unique_urls),
+                    "cached": cached,
+                    "error_kind": None,
+                }
+            )
+            return
+
+        self._ensure_ready()
+        if not artwork_url:
+            artwork_url = f"{BASE_URL}/artwork/{hash_id}"
+
+        target_by_path = {u.split("?")[0]: u for u in missing}
+        target_set = set(missing)
+        captured: dict[str, int] = {}
+        total_missing = len(missing)
+
+        def on_response(resp) -> None:
+            try:
+                url = resp.url or ""
+                target_url = url if url in target_set else target_by_path.get(url.split("?")[0])
+                if not target_url or target_url in captured:
+                    return
+                if resp.status != 200:
+                    return
+                content_type = (resp.headers.get("content-type") or "").lower()
+                if not content_type.startswith("image/"):
+                    return
+                body = resp.body()
+                if not body or len(body) < 100:
+                    return
+                path = image_cache_path(target_url)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_bytes(body)
+                tmp.replace(path)
+                captured[target_url] = len(body)
+                self.image_downloaded.emit(
+                    {"url": target_url, "path": str(path), "ok": True, "hash_id": hash_id}
+                )
+                self.gallery_progress.emit(
+                    {"hash_id": hash_id, "done": len(captured), "total": total_missing}
+                )
+            except Exception:
+                log.warning("保存图库图片失败: %s", getattr(resp, "url", "?"), exc_info=True)
+
+        if self._page is None:
+            raise ApiError("browser", "浏览器页面尚未就绪。")
+        self._page.on("response", on_response)
+        frame_created = False
+        try:
+            self._page.evaluate(
+                """
+                (url) => {
+                  const old = document.getElementById('__as_gallery_frame');
+                  if (old) old.remove();
+                  const f = document.createElement('iframe');
+                  f.id = '__as_gallery_frame';
+                  f.src = url;
+                  f.setAttribute('aria-hidden', 'true');
+                  f.style.cssText = 'position:fixed;left:-12000px;top:0;width:1200px;height:900px;border:0;opacity:0;pointer-events:none;';
+                  document.body.appendChild(f);
+                }
+                """,
+                artwork_url,
+            )
+            frame_created = True
+
+            # 等待 iframe 文档加载
+            deadline = time.time() + 12
+            while time.time() < deadline and len(captured) < total_missing:
+                if self._active_load_id is not None and not self._is_active_load(self._active_load_id):
+                    # 分页加载优先：不要长时间占用工作线程
+                    break
+                try:
+                    state = self._page.evaluate(
+                        """() => {
+                          const f = document.getElementById('__as_gallery_frame');
+                          if (!f || !f.contentDocument) return 'none';
+                          const d = f.contentDocument;
+                          return d.readyState || 'loading';
+                        }"""
+                    )
+                except Exception:
+                    state = "none"
+                if state == "complete":
+                    break
+                time.sleep(0.35)
+
+            # 逐步滚动 iframe，触发懒加载图片
+            idle_rounds = 0
+            last_count = len(captured)
+            scroll_deadline = time.time() + 14
+            while time.time() < scroll_deadline and len(captured) < total_missing:
+                if self._active_load_id is not None and not self._is_active_load(self._active_load_id):
+                    break
+                try:
+                    self._page.evaluate(
+                        """() => {
+                          const f = document.getElementById('__as_gallery_frame');
+                          if (f && f.contentWindow) f.contentWindow.scrollBy(0, 760);
+                        }"""
+                    )
+                except Exception:
+                    pass
+                time.sleep(0.75)
+                if len(captured) == last_count:
+                    idle_rounds += 1
+                    # 页面可能已到底部；连续几轮没有新图就提前结束
+                    if idle_rounds >= 5:
+                        break
+                else:
+                    idle_rounds = 0
+                    last_count = len(captured)
+        finally:
+            if frame_created:
+                try:
+                    self._page.evaluate(
+                        """() => { const f = document.getElementById('__as_gallery_frame'); if (f) f.remove(); }"""
+                    )
+                except Exception:
+                    pass
+            try:
+                self._page.remove_listener("response", on_response)
+            except Exception:
+                pass
+
+        remaining = [u for u in missing if u not in captured]
+        self.gallery_ready.emit(
+            {
+                "hash_id": hash_id,
+                "downloaded": len(captured),
+                "missing": remaining,
+                "total": len(unique_urls),
+                "cached": cached,
+                "error_kind": None if captured or not remaining else "image",
+            }
+        )
