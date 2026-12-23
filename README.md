@@ -59,7 +59,21 @@ python main.py
 2. 自动加载当前年度第 1 页（24 件作品，首次需要逐件获取详情，约 12 秒）；
 3. 之后再次打开会直接使用本地缓存，几秒内即可显示。
 
-> 启动后请保持该 Edge 窗口打开：本工具的所有接口请求与图片加载都通过这个真实浏览器会话完成。
+> 启动后请保持该 Edge 窗口打开：本工具的所有接口请求与图片加载都通过这个真实浏览器会话完成。如果不小心关闭了该 Edge 窗口，下次加载、刷新或打开登录页时工具会自动重新启动 Edge（使用同一配置目录，登录会话保留）。
+
+### 卸载
+
+本工具是绿色程序：不写注册表、不装系统服务，所有运行数据都在项目目录的 `data\` 下。双击 `uninstall.bat` 即可卸载：
+
+```text
+1. 删除本地数据 data\（SQLite 缓存、图片缓存、应用专用 Edge 配置 data\msedge_profile（含登录会话）、日志、settings.json）
+2. 询问是否同时卸载 Python 依赖（playwright / PySide6 / requests，默认否，避免影响其他项目）
+3. 询问是否删除整个程序目录（源码、脚本、README、截图，默认否）
+```
+
+- 卸载只会结束使用 `data\msedge_profile` 的应用专用 Edge 进程，不会影响你日常使用的系统 Edge 及其登录状态。
+- 支持命令行参数：`uninstall.bat --yes`（跳过确认，仅清理本地数据）、`uninstall.bat --deps`（同时卸载 Python 依赖）、`uninstall.bat --all`（清理后删除整个程序目录）。
+- 也可以手动卸载：关闭本工具后直接删除项目目录即可（若曾选择安装依赖且不再需要，可执行 `python -m pip uninstall playwright PySide6 requests`）。
 
 ## 使用说明
 
@@ -138,7 +152,7 @@ python main.py
 .
 ├── main.py                  # 程序入口：日志、主题、主窗口
 ├── requirements.txt
-├── install.bat / start.bat
+├── install.bat / start.bat / uninstall.bat
 ├── app/
 │   ├── config.py            # 路径、限速、缓存有效期、接口上限等常量
 │   ├── models.py            # Project 数据模型、接口字段解析、HTML 清理、格式化
@@ -166,6 +180,7 @@ python main.py
 python tests\test_units.py          # 单元测试：字段解析、HTML 清理、错误映射、缓存（不联网）
 python tests\test_worker_e2e.py     # 工作线程端到端：真实采集 2 页、校验点赞降序/年份/字段、缓存复用、图库图片
 python tests\test_login_flow.py     # 登录流程：游客模式、打开登录页、检测登录、退出登录、登录失效提示
+python tests\test_browser_recovery.py  # 关闭工具打开的 Edge 窗口后，自动重启 Edge 并恢复登录页/加载
 python tests\test_ui_smoke.py       # 界面端到端：网格、详情页、图片查看器、登录对话框、429 提示、加载更多（含截图）
 python tests\test_year_switch.py    # 年份切换（上一年度 / 全部年份）与刷新
 ```
@@ -177,6 +192,7 @@ python tests\test_year_switch.py    # 年份切换（上一年度 / 全部年份
 - 第 1 页重复请求命中缓存（约 0.3 秒返回，未重复请求搜索接口）；刷新后重新抓取（约 11 秒）。
 - 详情页图库：7 张 / 12 张 / 23 张图片全部通过同源 iframe 捕获并写入磁盘缓存，再次打开直接读缓存。
 - 登录流程：游客模式、打开 Edge 登录页、检测登录、退出登录、登录失效提示均通过（未使用任何真实账号密码进行自动化登录）。
+- 浏览器恢复：结束工具打开的 Edge 进程后再次点击“打开 Edge 登录页”，工作线程自动重启 Edge（同一配置目录）并成功打开登录页，随后检测登录与加载作品均正常。
 
 ## 已知限制（V0.1 范围）
 

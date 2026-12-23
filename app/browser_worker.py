@@ -433,6 +433,74 @@ class BrowserWorker(QThread):
             pass
 
     # ------------------------------------------------------------------ 页面就绪/挑战检测
+    @staticmethod
+    def _is_closed_error(exc: BaseException) -> bool:
+        """判断异常是否因为 Edge 窗口/页面/上下文被关闭。"""
+        text = str(exc).lower()
+        return (
+            "has been closed" in text
+            or "target closed" in text
+            or "browser has disconnected" in text
+            or "browser has been closed" in text
+            or "connection closed" in text
+        )
+
+    @staticmethod
+    def _friendly_error(exc: BaseException) -> str:
+        """把 Playwright 的长错误信息压缩成一行可读文字（去掉 Browser logs 等细节）。"""
+        text = str(exc).strip()
+        for marker in ("\nBrowser logs", "\nCall log", "\n==="):
+            idx = text.find(marker)
+            if idx > 0:
+                text = text[:idx]
+        first = text.splitlines()[0].strip() if text else exc.__class__.__name__
+        return first[:180]
+
+    def _browser_alive(self) -> bool:
+        """Edge 窗口是否仍然打开且可用。"""
+        if self._context is None or self._page is None:
+            return False
+        try:
+            if self._page.is_closed():
+                return False
+            _ = self._context.pages  # 上下文被关闭时访问会抛异常
+            return True
+        except Exception:
+            return False
+
+    def _restart_browser(self, reason: str = "") -> bool:
+        """Edge 窗口被手动关闭或上下文失效时，用同一个应用专用配置目录重新启动 Edge。"""
+        log.warning("Edge 窗口不可用（%s），正在重新启动浏览器…", reason or "已关闭")
+        self._close_login_page()
+        try:
+            if self._cdp is not None:
+                self._cdp.detach()
+        except Exception:
+            pass
+        self._cdp = None
+        try:
+            if self._context is not None:
+                self._context.close()
+        except Exception:
+            pass
+        self._context = None
+        self._page = None
+        try:
+            if self._pw is not None:
+                self._pw.stop()
+        except Exception:
+            pass
+        self._pw = None
+        self._public_token = None
+        try:
+            ok = self._launch_browser()
+        except Exception as exc:
+            log.error("重新启动 Edge 失败: %s", exc, exc_info=True)
+            return False
+        if ok:
+            log.info("Edge 已重新启动（配置目录：%s）", self._profile_dir)
+        return ok
+
     def _page_state(self) -> tuple[str, str]:
         try:
             title = self._page.title() or ""
@@ -479,6 +547,14 @@ class BrowserWorker(QThread):
         return self._page_ready()
 
     def _ensure_ready(self) -> None:
+        if not self._browser_alive():
+            # 用户关闭了工具打开的 Edge 窗口：自动重新启动（同一配置目录，登录会话保留）
+            self._restart_browser("页面或 Edge 窗口已关闭")
+            if not self._browser_alive():
+                raise ApiError(
+                    "browser",
+                    "工具打开的 Edge 窗口已被关闭，且自动重新启动失败。请确认 Microsoft Edge 可用后重试。",
+                )
         if self._page_ready():
             return
         if not self._goto_home():
@@ -521,12 +597,24 @@ class BrowserWorker(QThread):
           }
         }
         """
-        try:
-            result = self._page.evaluate(
-                js, {"url": path, "method": method, "body": body, "headers": headers or {}}
-            )
-        except Exception as exc:
-            raise ApiError("browser", f"浏览器内请求失败：{exc}") from exc
+        for attempt in range(2):
+            if self._page is None or self._page.is_closed():
+                if not self._restart_browser("请求前发现 Edge 页面已关闭"):
+                    raise ApiError("browser", "Edge 窗口已被关闭，且自动重新启动失败。")
+            try:
+                result = self._page.evaluate(
+                    js, {"url": path, "method": method, "body": body, "headers": headers or {}}
+                )
+                break
+            except Exception as exc:
+                if attempt == 0 and self._is_closed_error(exc):
+                    # Edge 窗口在请求过程中被关闭：重启浏览器后重试一次
+                    if not self._restart_browser("请求过程中 Edge 窗口被关闭"):
+                        raise ApiError("browser", "Edge 窗口已被关闭，且自动重新启动失败。") from exc
+                    continue
+                raise ApiError("browser", f"浏览器内请求失败：{self._friendly_error(exc)}") from exc
+        else:  # pragma: no cover - 两次都在关闭后失败
+            raise ApiError("browser", "Edge 窗口已被关闭，且自动重新启动失败。")
         if not isinstance(result, dict):
             raise ApiError("browser", "浏览器返回了无法识别的结果。")
         return result
@@ -707,16 +795,37 @@ class BrowserWorker(QThread):
             if exc.kind in ("challenge", "rate_limit", "forbidden", "browser"):
                 self.notice.emit({"kind": exc.kind, "message": exc.message})
 
+    def _open_login_page_once(self) -> None:
+        """在当前 Edge 上下文中打开（或置前）ArtStation 登录页。"""
+        if self._context is None:
+            raise ApiError("browser", "浏览器尚未启动。")
+        if self._login_page is None or self._login_page.is_closed():
+            self._login_page = self._context.new_page()
+            self._login_page.set_default_timeout(45000)
+            self._login_page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
+        else:
+            self._login_page.bring_to_front()
+
     def _job_open_login(self, payload: dict[str, Any]) -> None:
         try:
-            if self._context is None:
-                raise ApiError("browser", "浏览器尚未启动。")
-            if self._login_page is None or self._login_page.is_closed():
-                self._login_page = self._context.new_page()
-                self._login_page.set_default_timeout(45000)
-                self._login_page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
-            else:
-                self._login_page.bring_to_front()
+            if not self._browser_alive():
+                # 工具打开的 Edge 窗口被关闭：自动重启后再打开登录页
+                self._restart_browser("打开登录页前发现 Edge 窗口已关闭")
+                if not self._browser_alive():
+                    raise ApiError("browser", "工具打开的 Edge 窗口已被关闭，且自动重新启动失败。请重新打开本工具后再试。")
+            try:
+                self._open_login_page_once()
+            except ApiError:
+                raise
+            except Exception as exc:
+                if not self._is_closed_error(exc):
+                    raise
+                # 打开登录页的瞬间 Edge 窗口被关闭：重启后重试一次
+                log.warning("打开登录页时 Edge 窗口被关闭，重启浏览器后重试")
+                self._close_login_page()
+                if not self._restart_browser("打开登录页时 Edge 窗口被关闭"):
+                    raise ApiError("browser", "工具打开的 Edge 窗口已被关闭，且自动重新启动失败。请重新打开本工具后再试。") from exc
+                self._open_login_page_once()
             self.login_action.emit(
                 {
                     "action": "open_login",
@@ -724,18 +833,24 @@ class BrowserWorker(QThread):
                     "message": "已在 Edge 中打开 ArtStation 登录页。请在 Edge 里手动完成登录，然后点击“检测登录状态”。",
                 }
             )
+        except ApiError as exc:
+            self._close_login_page()
+            self.login_action.emit({"action": "open_login", "ok": False, "message": exc.message})
         except Exception as exc:
             self._close_login_page()
-            self.login_action.emit(
-                {
-                    "action": "open_login",
-                    "ok": False,
-                    "message": f"打开登录页失败：{exc}",
-                }
-            )
+            log.warning("打开登录页失败: %s", exc, exc_info=True)
+            if self._is_closed_error(exc):
+                message = "Edge 窗口刚刚被关闭，登录页未能打开。请再点击一次“打开 Edge 登录页”，工具会自动重新启动 Edge。"
+            else:
+                message = f"打开登录页失败：{self._friendly_error(exc)}"
+            self.login_action.emit({"action": "open_login", "ok": False, "message": message})
 
     def _job_logout(self, payload: dict[str, Any]) -> None:
         try:
+            if not self._browser_alive():
+                self._restart_browser("退出登录前发现 Edge 窗口已关闭")
+                if not self._browser_alive():
+                    raise ApiError("browser", "Edge 窗口已被关闭，且自动重新启动失败。")
             if self._context is None:
                 raise ApiError("browser", "浏览器尚未启动。")
             self._context.clear_cookies()
@@ -760,10 +875,15 @@ class BrowserWorker(QThread):
                     "message": "已清除应用专用 Edge 配置中的登录会话。",
                 }
             )
+        except ApiError as exc:
+            self.login_action.emit({"action": "logout", "ok": False, "message": exc.message})
         except Exception as exc:
-            self.login_action.emit({"action": "logout", "ok": False, "message": f"退出登录失败：{exc}"})
+            log.warning("退出登录失败: %s", exc, exc_info=True)
+            self.login_action.emit({"action": "logout", "ok": False, "message": f"退出登录失败：{self._friendly_error(exc)}"})
 
     def _job_retry_ready(self, payload: dict[str, Any]) -> None:
+        if not self._browser_alive():
+            self._restart_browser("重试连接前发现 Edge 窗口已关闭")
         ready = self._goto_home()
         blocked_kind = None if ready else "challenge"
         message = "" if ready else "仍检测到人机验证页面。请先在 Edge 窗口中完成验证，再重试。"

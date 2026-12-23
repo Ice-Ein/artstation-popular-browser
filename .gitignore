@@ -17,3 +17,6 @@ Thumbs.db
 Desktop.ini
 *.tmp
 *.log
+
+# WorkBuddy 工作区记忆/内部数据
+.workbuddy-ai/
