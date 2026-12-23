@@ -353,7 +353,7 @@ class MainWindow(QMainWindow):
             self._set_status("已暂停：需要完成人机验证", busy=False)
             self._show_placeholder(
                 "需要完成人机验证",
-                "已暂停连接 ArtStation，不会尝试绕过验证。请在 Edge 窗口中完成验证，然后点击“重试”。",
+                "已暂停连接 ArtStation，不会尝试绕过验证。请在弹出的 Edge 窗口中完成安全验证（例如点击/勾选验证框），页面进入 ArtStation 后点击“重试”。",
                 "重试",
                 lambda: self.worker.submit("retry_ready"),
             )

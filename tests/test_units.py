@@ -61,6 +61,20 @@ def test_parse_response() -> None:
     data = w._parse_response({"status": 200, "text": '{"ok": 1}'}, "测试")
     check(data == {"ok": 1}, "200 响应未正确解析 JSON")
     check(_looks_like_challenge("Attention Required! | Cloudflare"), "挑战页关键字未识别")
+    check(
+        _looks_like_challenge("One more step\nPlease complete a security check to continue\nSession ID: abc IP Address: 1.2.3.4"),
+        "Cloudflare 新版 “One more step” 验证页未识别",
+    )
+    check(
+        _looks_like_challenge("Verify you are human by completing the action below. cf-turnstile"),
+        "Turnstile 验证页未识别",
+    )
+    check(
+        not _looks_like_challenge(
+            "Explore Learn Shop Find a Job Hire Sign up Sign In Join the leading showcase platform for art and design."
+        ),
+        "正常首页文本被误判为挑战页",
+    )
     check(not _looks_like_challenge('{"id": 1}'), "正常 JSON 被误判为挑战页")
 
 
@@ -199,7 +213,56 @@ def test_cache() -> None:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-for fn in (test_parse_response, test_user_status, test_years, test_detail_parsing, test_sanitize, test_cache):
+# ------------------------------------------------------------------ 页面就绪判定
+class _FakeLocator:
+    def __init__(self, body: str) -> None:
+        self._body = body
+
+    def inner_text(self, timeout: int = 0) -> str:
+        return self._body
+
+
+class _FakePage:
+    def __init__(self, url: str, title: str, body: str) -> None:
+        self.url = url
+        self._title = title
+        self._body = body
+
+    def title(self) -> str:
+        return self._title
+
+    def locator(self, selector: str) -> _FakeLocator:
+        return _FakeLocator(self._body)
+
+
+def test_page_ready_challenge() -> None:
+    w = BrowserWorker()
+    # 标题里带 ArtStation 但正文是 Cloudflare 新版验证页：不能判定为已就绪
+    w._page = _FakePage(
+        "https://www.artstation.com/?sort_by=community&dimension=all",
+        "ArtStation",
+        "One more step\nPlease complete a security check to continue\nSession ID: 0123abcd IP Address: 1.2.3.4",
+    )
+    check(w._page_ready() is False, "Cloudflare “One more step” 验证页被误判为已就绪")
+    check(w._page_shows_challenge() is True, "未识别出 Cloudflare “One more step” 验证页")
+
+    # 正常首页
+    w._page = _FakePage(
+        "https://www.artstation.com/",
+        "ArtStation - All Channels",
+        "Explore Learn Shop Find a Job Hire Sign up Sign In Join the leading showcase platform for art and design.",
+    )
+    check(w._page_ready() is True, "正常 ArtStation 首页应判定为已就绪")
+    check(w._page_shows_challenge() is False, "正常首页被误判为验证页")
+
+    # 非 ArtStation 页面
+    w._page = _FakePage("https://example.com/", "Example", "ArtStation")
+    check(w._page_ready() is False, "非 ArtStation 域名的页面不应判定为已就绪")
+    w._page = None
+    check(w._page_ready() is False, "页面为空时不应判定为已就绪")
+
+
+for fn in (test_parse_response, test_user_status, test_years, test_detail_parsing, test_sanitize, test_cache, test_page_ready_challenge):
     try:
         fn()
     except Exception as exc:  # noqa: BLE001

@@ -44,8 +44,10 @@ class LoginDialog(QDialog):
         root.addWidget(title)
 
         desc = QLabel(
-            "本工具使用 Microsoft Edge 打开 ArtStation 登录页，由你在浏览器中手动登录。"
-            "登录会话保存在本机应用专用的 Edge 配置目录中，下次启动会自动复用。",
+            "本工具使用 Microsoft Edge 的独立配置目录（data/msedge_profile）打开 ArtStation 登录页，由你在浏览器中手动登录。"
+            "登录会话保存在该目录中，下次启动会自动复用，不会读取或改动你日常使用的 Edge。\n"
+            "说明：Edge 不允许自动化工具直接接管默认配置目录，因此无法直接读取你日常 Edge 里的登录状态；"
+            "请在工具打开的 Edge 窗口中登录一次，之后无需重复登录。",
             self,
         )
         desc.setObjectName("DialogBody")
@@ -78,7 +80,7 @@ class LoginDialog(QDialog):
 
         privacy = QLabel(
             "隐私说明：不会读取或保存你的密码，也不会上传登录凭证。"
-            "如需退出，可点击下方“退出登录”，仅清除应用专用 Edge 配置中的会话。",
+            "如需退出，可点击下方“退出登录”，仅清除工具独立 Edge 配置中的会话，不影响你日常 Edge。",
             self,
         )
         privacy.setObjectName("Muted")
@@ -161,7 +163,7 @@ class LoginDialog(QDialog):
             username = status.get("username") or ""
             extra = f"（@{username}）" if username and username != name else ""
             self.status_dot.set_color("#35c98a")
-            self.status_label.setText(f"已登录：{name}{extra}\n登录会话已保存在应用专用 Edge 配置中。")
+            self.status_label.setText(f"已登录：{name}{extra}\n登录会话已保存在工具独立 Edge 配置中（下次启动自动复用）。")
             self.logout_btn.show()
         else:
             self.status_dot.set_color("#8b94a3")
@@ -190,7 +192,7 @@ class LoginDialog(QDialog):
             if ok and status.get("logged_in"):
                 self.clear_warning()
                 self.set_status(status)
-                self.stop_busy("登录成功，会话已保存到应用专用 Edge 配置，下次启动会自动复用。", "success")
+                self.stop_busy("登录成功，会话已保存到工具独立 Edge 配置，下次启动会自动复用，无需重复登录。", "success")
             elif ok:
                 self.set_status(status)
                 self.stop_busy("尚未检测到登录状态。请先在 Edge 登录页完成登录，再点击“检测登录状态”。", "warning")
@@ -219,7 +221,7 @@ class AccessNoticeDialog(QDialog):
     }
 
     HINTS = {
-        "challenge": "已暂停数据加载，不会尝试绕过验证。请在 Edge 窗口中完成验证，然后回到这里点击“重试”。",
+        "challenge": "已暂停数据加载，不会尝试绕过验证。请在弹出的 Edge 窗口中完成安全验证（例如点击/勾选验证框，或按页面提示操作），页面进入 ArtStation 后回到这里点击“重试”。",
         "rate_limit": "已暂停加载，不会自动重试或绕过限制。建议等待几分钟后再点击“重试”。",
         "auth": "请重新登录后再继续。公共作品数据仍可以游客模式浏览。",
         "forbidden": "ArtStation 拒绝了本次请求。请稍后再试；如持续出现，可在 Edge 中打开 ArtStation 确认账号状态。",

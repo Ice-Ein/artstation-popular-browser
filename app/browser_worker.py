@@ -64,6 +64,11 @@ CHALLENGE_MARKERS = (
     "verify you are human",
     "checking your browser",
     "challenge validation",
+    # Cloudflare 新版托管验证页（“One more step / Please complete a security check to continue”）
+    "one more step",
+    "complete a security check",
+    "security check to continue",
+    "cf-turnstile",
 )
 
 
@@ -356,13 +361,16 @@ class BrowserWorker(QThread):
             pw = None
             try:
                 pw = sync_playwright().start()
+                # chromium_sandbox=True：不传 --no-sandbox，避免 Edge 出现“不受支持的命令行标志”提示，同时保留沙箱
+                # --disable-background-mode：关闭工具窗口后 Edge 不驻留后台，配置目录锁能及时释放
                 context = pw.chromium.launch_persistent_context(
                     user_data_dir=str(profile),
                     channel=channel,
                     headless=False,
                     viewport={"width": 1440, "height": 900},
                     locale="en-US",
-                    args=["--window-size=1380,920"],
+                    chromium_sandbox=True,
+                    args=["--window-size=1380,920", "--disable-background-mode"],
                 )
                 self._pw = pw
                 self._context = context
@@ -386,7 +394,7 @@ class BrowserWorker(QThread):
                     log.warning("无法启用 CDP 缓存禁用，图库图片仍会尝试加载", exc_info=True)
                 break
             except Exception as exc:
-                errors.append(f"{channel}: {exc}")
+                errors.append(f"{channel}: {self._friendly_error(exc)}")
                 try:
                     if pw is not None:
                         pw.stop()
@@ -522,27 +530,54 @@ class BrowserWorker(QThread):
         if not url.startswith(BASE_URL):
             return False
         title, body = self._page_state()
-        lower_title = title.lower()
-        if "just a moment" in lower_title or "attention required" in lower_title:
+        # 人机验证页（含 Cloudflare 新版 “One more step” 页面）一律视为未就绪
+        if _looks_like_challenge(title) or _looks_like_challenge(body):
             return False
-        if _looks_like_challenge(body) and "artstation" not in lower_title:
+        return "artstation" in title.lower() or "artstation" in body.lower()
+
+    def _page_shows_challenge(self) -> bool:
+        if self._page is None:
             return False
-        return "artstation" in lower_title or "artstation" in body.lower()
+        try:
+            title = self._page.title() or ""
+        except Exception:
+            title = ""
+        try:
+            body = self._page.locator("body").inner_text(timeout=1200)[:900]
+        except Exception:
+            body = ""
+        return _looks_like_challenge(title) or _looks_like_challenge(body)
 
     def _goto_home(self) -> bool:
         """打开 ArtStation 首页；如遇 Cloudflare 验证，仅等待用户完成，不尝试绕过。"""
         if self._page is None:
             return False
+        if self._page_ready():
+            return True
         try:
-            self._page.goto(HOME_URL, wait_until="domcontentloaded", timeout=45000)
-        except Exception as exc:
-            log.warning("打开 ArtStation 首页异常: %s", exc)
-        deadline = time.time() + 25
+            current_url = self._page.url or ""
+        except Exception:
+            current_url = ""
+        if not (current_url.startswith(BASE_URL) and self._page_shows_challenge()):
+            # 已经在展示验证页时不重新加载，避免重置用户正在完成的验证
+            try:
+                self._page.goto(HOME_URL, wait_until="domcontentloaded", timeout=45000)
+            except Exception as exc:
+                log.warning("打开 ArtStation 首页异常: %s", exc)
+        deadline = time.time() + 35
+        fronted = False
         while time.time() < deadline:
             if self._stop_event.is_set():
                 return False
             if self._page_ready():
                 return True
+            if not fronted and self._page_shows_challenge():
+                # 出现人机验证时把 Edge 窗口置前，方便用户手动完成验证
+                fronted = True
+                try:
+                    self._page.bring_to_front()
+                except Exception:
+                    pass
             time.sleep(1.5)
         return self._page_ready()
 
