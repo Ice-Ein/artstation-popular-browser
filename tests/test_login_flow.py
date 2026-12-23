@@ -2,6 +2,7 @@
 
 1. 游客模式启动：login_changed(logged_in=False)
 2. 打开登录页（在 Edge 中新建标签页打开 /users/sign_in）
+2b. 重新加载登录页（验证挂件空白/卡住时的重载入口）
 3. 检测登录状态（游客）
 4. 退出登录（清除应用专用 Edge 配置中的会话）
 5. 登录失效提示：若本地记录曾登录但当前会话已失效，启动时发出 login_expired
@@ -68,8 +69,14 @@ def run_flow() -> int:
                 worker.stop()
                 app.quit()
                 return
-            state["step"] = "check_login"
-            worker.submit("check_login")
+            state["opened"] = state.get("opened", 0) + 1
+            if state["opened"] == 1:
+                # 首次打开后验证“重新加载登录页”任务（对应验证挂件空白时的重载入口）
+                state["step"] = "reload_login"
+                worker.submit("reload_login", reload=True)
+            else:
+                state["step"] = "check_login"
+                worker.submit("check_login")
         elif action == "check_login":
             if not ok:
                 results.append(f"检测登录失败：{d.get('message')}")
@@ -110,6 +117,10 @@ def run_flow() -> int:
         results.append("流程 1 不应触发 login_expired")
     if not any(a.get("action") == "open_login" and a.get("ok") for a in state["actions"]):
         results.append("流程 1 未成功打开登录页")
+    if state.get("opened", 0) < 2:
+        results.append("流程 1 未成功重新加载登录页")
+    if not any("重新加载" in str(a.get("message", "")) for a in state["actions"]):
+        results.append("流程 1 未收到重新加载登录页的提示")
     if not any(a.get("action") == "check_login" and a.get("ok") for a in state["actions"]):
         results.append("流程 1 未成功检测登录状态")
     if not any(a.get("action") == "logout" and a.get("ok") for a in state["actions"]):

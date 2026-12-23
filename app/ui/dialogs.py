@@ -21,6 +21,7 @@ from .widgets import Dot, Spinner
 
 class LoginDialog(QDialog):
     open_login_requested = Signal()
+    reload_login_requested = Signal()
     check_login_requested = Signal()
     logout_requested = Signal()
 
@@ -46,6 +47,9 @@ class LoginDialog(QDialog):
         desc = QLabel(
             "本工具使用 Microsoft Edge 的独立配置目录（data/msedge_profile）打开 ArtStation 登录页，由你在浏览器中手动登录。"
             "登录会话保存在该目录中，下次启动会自动复用，不会读取或改动你日常使用的 Edge。\n"
+            "登录步骤：在 Edge 窗口中输入账号密码并点击 Sign in；ArtStation 可能弹出“One more step / Please complete a security check”"
+            "（hCaptcha 图片或动态验证），这是网站的人机验证，需要你在 Edge 窗口中手动完成，工具不会绕过。"
+            "若验证框空白或卡住，请点击下方“重新加载登录页”。登录成功后回到这里点击“检测登录状态”。\n"
             "说明：Edge 不允许自动化工具直接接管默认配置目录，因此无法直接读取你日常 Edge 里的登录状态；"
             "请在工具打开的 Edge 窗口中登录一次，之后无需重复登录。",
             self,
@@ -105,6 +109,12 @@ class LoginDialog(QDialog):
         self.open_btn.clicked.connect(self.open_login_requested.emit)
         buttons.addWidget(self.open_btn)
 
+        self.reload_btn = QPushButton("重新加载登录页", self)
+        self.reload_btn.setObjectName("GhostButton")
+        self.reload_btn.setCursor(Qt.PointingHandCursor)
+        self.reload_btn.clicked.connect(self.reload_login_requested.emit)
+        buttons.addWidget(self.reload_btn)
+
         self.check_btn = QPushButton("检测登录状态", self)
         self.check_btn.setObjectName("GhostButton")
         self.check_btn.setCursor(Qt.PointingHandCursor)
@@ -128,6 +138,7 @@ class LoginDialog(QDialog):
 
     def _set_buttons_enabled(self, enabled: bool) -> None:
         self.open_btn.setEnabled(enabled)
+        self.reload_btn.setEnabled(enabled)
         self.check_btn.setEnabled(enabled)
         self.logout_btn.setEnabled(enabled)
 

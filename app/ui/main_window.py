@@ -591,6 +591,7 @@ class MainWindow(QMainWindow):
         if self.login_dialog is None:
             dialog = LoginDialog(self)
             dialog.open_login_requested.connect(self._request_open_login)
+            dialog.reload_login_requested.connect(self._request_reload_login)
             dialog.check_login_requested.connect(self._request_check_login)
             dialog.logout_requested.connect(self._request_logout)
             dialog.finished.connect(lambda _result, d=dialog: self._on_login_dialog_closed(d))
@@ -614,6 +615,11 @@ class MainWindow(QMainWindow):
         if self.login_dialog is not None:
             self.login_dialog.set_busy("正在 Edge 中打开 ArtStation 登录页…")
         self.worker.submit("open_login")
+
+    def _request_reload_login(self) -> None:
+        if self.login_dialog is not None:
+            self.login_dialog.set_busy("正在重新加载 Edge 登录页…")
+        self.worker.submit("reload_login", reload=True)
 
     def _request_check_login(self) -> None:
         if self.login_dialog is not None:

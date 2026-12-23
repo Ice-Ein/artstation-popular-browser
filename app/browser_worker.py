@@ -253,7 +253,7 @@ class BrowserWorker(QThread):
             self._job_load_page(payload)
         elif kind == "check_login":
             self._job_check_login(payload)
-        elif kind == "open_login":
+        elif kind in ("open_login", "reload_login"):
             self._job_open_login(payload)
         elif kind == "logout":
             self._job_logout(payload)
@@ -283,7 +283,7 @@ class BrowserWorker(QThread):
         elif kind == "check_login":
             self.login_action.emit({"action": "check_login", "ok": False, "message": exc.message})
             self.notice.emit({"kind": exc.kind, "message": exc.message})
-        elif kind == "open_login":
+        elif kind in ("open_login", "reload_login"):
             self.login_action.emit({"action": "open_login", "ok": False, "message": exc.message})
         elif kind == "logout":
             self.login_action.emit({"action": "logout", "ok": False, "message": exc.message})
@@ -329,8 +329,9 @@ class BrowserWorker(QThread):
                     "partial": [],
                 }
             )
-        elif kind in ("check_login", "open_login", "logout"):
-            self.login_action.emit({"action": kind, "ok": False, "message": message})
+        elif kind in ("check_login", "open_login", "reload_login", "logout"):
+            action = "open_login" if kind == "reload_login" else kind
+            self.login_action.emit({"action": action, "ok": False, "message": message})
         elif kind == "retry_ready":
             self.browser_failed.emit(message)
         elif kind == "load_detail":
@@ -855,8 +856,8 @@ class BrowserWorker(QThread):
             if exc.kind in ("challenge", "rate_limit", "forbidden", "browser", "network"):
                 self.notice.emit({"kind": exc.kind, "message": exc.message})
 
-    def _open_login_page_once(self) -> None:
-        """在当前 Edge 上下文中打开（或置前）ArtStation 登录页。"""
+    def _open_login_page_once(self, reload: bool = False) -> None:
+        """在当前 Edge 上下文中打开（或置前/重新加载）ArtStation 登录页。"""
         if self._context is None:
             raise ApiError("browser", "浏览器尚未启动。")
         if self._login_page is None or self._login_page.is_closed():
@@ -867,10 +868,20 @@ class BrowserWorker(QThread):
                     "network",
                     f"打开登录页失败：无法连接 ArtStation（{self._last_nav_error or '网络异常'}）。请检查网络后重试。",
                 )
-        else:
+        elif reload:
+            # 验证页挂件空白/卡住时，由用户主动触发重新加载，让验证脚本重新渲染
+            if not self._navigate(self._login_page, LOGIN_URL):
+                raise ApiError(
+                    "network",
+                    f"重新加载登录页失败：无法连接 ArtStation（{self._last_nav_error or '网络异常'}）。请检查网络后重试。",
+                )
+        try:
             self._login_page.bring_to_front()
+        except Exception:
+            pass
 
     def _job_open_login(self, payload: dict[str, Any]) -> None:
+        reload = bool(payload.get("reload"))
         try:
             if not self._browser_alive():
                 # 工具打开的 Edge 窗口被关闭：自动重启后再打开登录页
@@ -878,7 +889,7 @@ class BrowserWorker(QThread):
                 if not self._browser_alive():
                     raise ApiError("browser", "工具打开的 Edge 窗口已被关闭，且自动重新启动失败。请重新打开本工具后再试。")
             try:
-                self._open_login_page_once()
+                self._open_login_page_once(reload=reload)
             except ApiError:
                 raise
             except Exception as exc:
@@ -889,19 +900,25 @@ class BrowserWorker(QThread):
                 self._close_login_page()
                 if not self._restart_browser("打开登录页时 Edge 窗口被关闭"):
                     raise ApiError("browser", "工具打开的 Edge 窗口已被关闭，且自动重新启动失败。请重新打开本工具后再试。") from exc
-                self._open_login_page_once()
-            self.login_action.emit(
-                {
-                    "action": "open_login",
-                    "ok": True,
-                    "message": "已在 Edge 中打开 ArtStation 登录页。请在 Edge 里手动完成登录，然后点击“检测登录状态”。",
-                }
-            )
+                self._open_login_page_once(reload=reload)
+            if reload:
+                message = (
+                    "已重新加载 Edge 登录页。请在 Edge 窗口中完成登录（包括可能出现的“One more step”人机验证），"
+                    "然后点击“检测登录状态”。"
+                )
+            else:
+                message = (
+                    "已在 Edge 中打开 ArtStation 登录页。请在 Edge 里手动完成登录"
+                    "（若出现“One more step”人机验证，需要你在 Edge 窗口中完成），然后点击“检测登录状态”。"
+                )
+            self.login_action.emit({"action": "open_login", "ok": True, "message": message})
         except ApiError as exc:
-            self._close_login_page()
+            if not reload:
+                self._close_login_page()
             self.login_action.emit({"action": "open_login", "ok": False, "message": exc.message})
         except Exception as exc:
-            self._close_login_page()
+            if not reload:
+                self._close_login_page()
             log.warning("打开登录页失败: %s", exc, exc_info=True)
             if self._is_closed_error(exc):
                 message = "Edge 窗口刚刚被关闭，登录页未能打开。请再点击一次“打开 Edge 登录页”，工具会自动重新启动 Edge。"
