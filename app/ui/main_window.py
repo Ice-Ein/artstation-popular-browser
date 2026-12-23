@@ -102,7 +102,7 @@ class MainWindow(QMainWindow):
 
         self._show_placeholder(
             "正在启动 Edge 并连接 ArtStation…",
-            "首次启动会在 Edge 中打开 ArtStation。如出现人机验证，请在 Edge 窗口中手动完成，本工具不会尝试绕过。",
+            "浏览器在后台隐藏运行（不显示 Edge 窗口）。如出现人机验证，会自动弹出 Edge 窗口，请手动完成，本工具不会尝试绕过；也可点击右上角登录状态在软件内登录账号。",
         )
 
     def _build_toolbar(self) -> QWidget:
@@ -410,7 +410,7 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentIndex(0)
             self._show_placeholder(
                 "正在加载作品…",
-                "正在请求 ArtStation 原生点赞排序，并逐件获取真实详情。首次加载需要一些时间，请保持 Edge 窗口打开。",
+                "正在请求 ArtStation 原生点赞排序，并逐件获取真实详情。首次加载需要一些时间；浏览器在后台运行，无需打开或保持 Edge 窗口。",
             )
             self._update_info()
         self.is_loading = True
@@ -590,8 +590,9 @@ class MainWindow(QMainWindow):
     def show_login_dialog(self, expired: bool = False, expired_message: str = "") -> None:
         if self.login_dialog is None:
             dialog = LoginDialog(self)
-            dialog.open_login_requested.connect(self._request_open_login)
-            dialog.reload_login_requested.connect(self._request_reload_login)
+            dialog.browser_login_requested.connect(self._request_browser_login)
+            dialog.browser_login_finish_requested.connect(self._request_finish_browser_login)
+            dialog.password_login_requested.connect(self._request_password_login)
             dialog.check_login_requested.connect(self._request_check_login)
             dialog.logout_requested.connect(self._request_logout)
             dialog.finished.connect(lambda _result, d=dialog: self._on_login_dialog_closed(d))
@@ -611,15 +612,23 @@ class MainWindow(QMainWindow):
         if self.login_dialog is dialog:
             self.login_dialog = None
 
-    def _request_open_login(self) -> None:
+    def _request_browser_login(self) -> None:
         if self.login_dialog is not None:
-            self.login_dialog.set_busy("正在 Edge 中打开 ArtStation 登录页…")
-        self.worker.submit("open_login")
+            self.login_dialog.set_busy("正在切换到普通 Edge 窗口，请稍候…")
+        self.worker.submit("browser_login")
 
-    def _request_reload_login(self) -> None:
+    def _request_finish_browser_login(self) -> None:
+        self.worker.request_finish_clean_login()
         if self.login_dialog is not None:
-            self.login_dialog.set_busy("正在重新加载 Edge 登录页…")
-        self.worker.submit("reload_login", reload=True)
+            self.login_dialog.finish_btn.hide()
+            self.login_dialog.set_prompt("正在关闭普通 Edge 窗口并检测登录状态…")
+            self.login_dialog.spinner.start()
+
+    def _request_password_login(self, email: str, password: str) -> None:
+        if self.login_dialog is not None:
+            self.login_dialog.email_edit.setText(email)
+            self.login_dialog.set_busy("正在后台提交登录，请稍候…")
+        self.worker.submit("password_login", email=email, password=password)
 
     def _request_check_login(self) -> None:
         if self.login_dialog is not None:

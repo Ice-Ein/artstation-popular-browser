@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import queue
+import subprocess
 import threading
 import time
 import traceback
@@ -16,6 +18,7 @@ from typing import Any, Optional
 from PySide6.QtCore import QThread, Signal
 from playwright.sync_api import sync_playwright
 
+from . import window_control
 from .cache import Cache
 from .config import (
     API_MAX_PAGE_PRODUCT,
@@ -24,6 +27,7 @@ from .config import (
     DB_PATH,
     DETAIL_CACHE_TTL_SECONDS,
     DETAIL_MIN_INTERVAL,
+    HIDE_BROWSER_WINDOW,
     HOME_URL,
     IMAGE_CACHE_DIR,
     LOGIN_URL,
@@ -114,6 +118,9 @@ class BrowserWorker(QThread):
         search_interval: float = SEARCH_MIN_INTERVAL,
         detail_interval: float = DETAIL_MIN_INTERVAL,
         page_size: int = 24,
+        hidden_window: bool = HIDE_BROWSER_WINDOW,
+        profile_root: Path | str | None = None,
+        login_timeout: float = 240.0,
     ) -> None:
         super().__init__(parent)
         self.channel = channel
@@ -122,6 +129,11 @@ class BrowserWorker(QThread):
         self.search_interval = float(search_interval)
         self.detail_interval = float(detail_interval)
         self.page_size = int(page_size)
+        # 后台隐藏运行：Edge 窗口创建在屏幕外并隐藏，正常浏览时用户看不到任何 Edge 窗口；
+        # 只在需要人工操作（人机验证、登录验证码、手动登录页）时自动恢复并置前。
+        self.hidden_window = bool(hidden_window)
+        self.profile_root = Path(profile_root) if profile_root else None
+        self.login_timeout = float(login_timeout)
 
         self._high: "queue.Queue[Optional[tuple[str, dict[str, Any]]]]" = queue.Queue()
         self._low: "queue.Queue[Optional[tuple[str, dict[str, Any]]]]" = queue.Queue()
@@ -142,8 +154,12 @@ class BrowserWorker(QThread):
         self._was_logged_in = False
         self._expired_notified = False
         self._current_channel = channel
-        self._profile_dir = profile_dir_for(channel)
+        self._profile_dir = profile_dir_for(channel, self.profile_root)
         self._last_nav_error = ""
+        self._hwnd: Optional[int] = None
+        self._window_hidden = False
+        self._clean_login_proc: Optional[subprocess.Popen] = None
+        self._clean_login_finish = threading.Event()
 
     # ------------------------------------------------------------------ 队列
     def submit(self, kind: str, **payload: Any) -> None:
@@ -162,6 +178,10 @@ class BrowserWorker(QThread):
         self._stop_event.set()
         self._high.put(None)
         self._low.put(None)
+
+    def request_finish_clean_login(self) -> None:
+        """界面线程调用：通知“普通 Edge 窗口登录”任务结束等待，关闭登录窗口并检测登录状态。"""
+        self._clean_login_finish.set()
 
     def _is_active_load(self, load_id: int) -> bool:
         with self._lock:
@@ -255,6 +275,10 @@ class BrowserWorker(QThread):
             self._job_check_login(payload)
         elif kind in ("open_login", "reload_login"):
             self._job_open_login(payload)
+        elif kind == "password_login":
+            self._job_password_login(payload)
+        elif kind == "browser_login":
+            self._job_browser_login(payload)
         elif kind == "logout":
             self._job_logout(payload)
         elif kind == "retry_ready":
@@ -285,6 +309,8 @@ class BrowserWorker(QThread):
             self.notice.emit({"kind": exc.kind, "message": exc.message})
         elif kind in ("open_login", "reload_login"):
             self.login_action.emit({"action": "open_login", "ok": False, "message": exc.message})
+        elif kind in ("password_login", "browser_login"):
+            self.login_action.emit({"action": kind, "ok": False, "message": exc.message})
         elif kind == "logout":
             self.login_action.emit({"action": "logout", "ok": False, "message": exc.message})
         elif kind == "retry_ready":
@@ -329,7 +355,7 @@ class BrowserWorker(QThread):
                     "partial": [],
                 }
             )
-        elif kind in ("check_login", "open_login", "reload_login", "logout"):
+        elif kind in ("check_login", "open_login", "reload_login", "logout", "password_login", "browser_login"):
             action = "open_login" if kind == "reload_login" else kind
             self.login_action.emit({"action": action, "ok": False, "message": message})
         elif kind == "retry_ready":
@@ -359,13 +385,25 @@ class BrowserWorker(QThread):
             channels.append("chrome")
         errors: list[str] = []
         for channel in channels:
-            profile = profile_dir_for(channel)
+            profile = profile_dir_for(channel, self.profile_root)
             profile.mkdir(parents=True, exist_ok=True)
             pw = None
             try:
                 pw = sync_playwright().start()
                 # chromium_sandbox=True：不传 --no-sandbox，避免 Edge 出现“不受支持的命令行标志”提示，同时保留沙箱
                 # --disable-background-mode：关闭工具窗口后 Edge 不驻留后台，配置目录锁能及时释放
+                # --window-position=-32000,-32000：后台隐藏模式，窗口先创建在屏幕外，再通过 Win32 隐藏（从任务栏移除）
+                args = [
+                    "--window-size=1380,920",
+                    "--disable-background-mode",
+                    # 后台隐藏运行时，禁止 Edge 在屏幕左上角弹出“翻译此页”气泡 / 崩溃恢复气泡
+                    "--disable-translate",
+                    "--disable-features=Translate,TranslateUI,msEdgeTranslate,msEdgeDefine",
+                    "--disable-session-crashed-bubble",
+                    "--hide-crash-restore-bubble",
+                ]
+                if self.hidden_window:
+                    args.append(f"--window-position={window_control.OFFSCREEN_LIMIT},-32000")
                 context = pw.chromium.launch_persistent_context(
                     user_data_dir=str(profile),
                     channel=channel,
@@ -373,7 +411,7 @@ class BrowserWorker(QThread):
                     viewport={"width": 1440, "height": 900},
                     locale="en-US",
                     chromium_sandbox=True,
-                    args=["--window-size=1380,920", "--disable-background-mode"],
+                    args=args,
                 )
                 self._pw = pw
                 self._context = context
@@ -388,6 +426,8 @@ class BrowserWorker(QThread):
                         pass
                 self._page.set_default_timeout(30000)
                 self._login_page = None
+                self._hwnd = None
+                self._window_hidden = False
                 try:
                     self._cdp = context.new_cdp_session(self._page)
                     self._cdp.send("Network.enable")
@@ -395,6 +435,7 @@ class BrowserWorker(QThread):
                 except Exception:
                     self._cdp = None
                     log.warning("无法启用 CDP 缓存禁用，图库图片仍会尝试加载", exc_info=True)
+                self._hide_browser_window(initial=True)
                 break
             except Exception as exc:
                 errors.append(f"{channel}: {self._friendly_error(exc)}")
@@ -412,6 +453,7 @@ class BrowserWorker(QThread):
         return self._goto_home()
 
     def _cleanup(self) -> None:
+        self._terminate_clean_login()
         try:
             if self._login_page is not None and not self._login_page.is_closed():
                 self._login_page.close()
@@ -431,6 +473,8 @@ class BrowserWorker(QThread):
             log.warning("关闭浏览器上下文失败", exc_info=True)
         self._context = None
         self._page = None
+        self._hwnd = None
+        self._window_hidden = False
         try:
             if self._pw is not None:
                 self._pw.stop()
@@ -498,6 +542,8 @@ class BrowserWorker(QThread):
             pass
         self._context = None
         self._page = None
+        self._hwnd = None
+        self._window_hidden = False
         try:
             if self._pw is not None:
                 self._pw.stop()
@@ -513,6 +559,59 @@ class BrowserWorker(QThread):
         if ok:
             log.info("Edge 已重新启动（配置目录：%s）", self._profile_dir)
         return ok
+
+    # ------------------------------------------------------------------ 后台隐藏窗口
+    def _hide_browser_window(self, initial: bool = False) -> None:
+        """隐藏工具专用 Edge 窗口（后台运行，不显示窗口也不占任务栏）。"""
+        if not self.hidden_window or not window_control.IS_WINDOWS:
+            return
+        hwnd = self._hwnd if window_control.is_window(self._hwnd) else None
+        if hwnd is None:
+            hwnd = window_control.wait_for_offscreen_window(2.5 if initial else 1.0)
+        if not hwnd:
+            log.warning("未找到工具专用 Edge 窗口句柄，跳过隐藏（窗口仍位于屏幕外）")
+            return
+        self._hwnd = hwnd
+        if window_control.hide_window(hwnd):
+            self._window_hidden = True
+            if initial:
+                log.info("Edge 已在后台隐藏运行（配置目录：%s）", self._profile_dir)
+        else:
+            log.warning("隐藏 Edge 窗口失败（窗口仍位于屏幕外）")
+
+    def _reveal_browser_window(self, reason: str = "") -> None:
+        """把后台隐藏的 Edge 窗口恢复到屏幕中央并置前，供用户完成人机验证/登录。"""
+        page = None
+        try:
+            if self._login_page is not None and not self._login_page.is_closed():
+                page = self._login_page
+            elif self._page is not None and not self._page.is_closed():
+                page = self._page
+        except Exception:
+            page = None
+        if not self.hidden_window or not window_control.IS_WINDOWS:
+            try:
+                if page is not None:
+                    page.bring_to_front()
+            except Exception:
+                pass
+            return
+        hwnd = self._hwnd if window_control.is_window(self._hwnd) else None
+        if hwnd is None:
+            hwnd = window_control.find_offscreen_window()
+        if hwnd:
+            self._hwnd = hwnd
+            if window_control.reveal_window(hwnd):
+                if self._window_hidden:
+                    log.info("已显示 Edge 窗口（%s）", reason or "需要人工操作")
+                self._window_hidden = False
+            else:
+                log.warning("恢复 Edge 窗口失败（%s）", reason or "需要人工操作")
+        try:
+            if page is not None:
+                page.bring_to_front()
+        except Exception:
+            pass
 
     def _page_state(self) -> tuple[str, str]:
         try:
@@ -585,12 +684,9 @@ class BrowserWorker(QThread):
             if self._page_ready():
                 return True
             if not fronted and self._page_shows_challenge():
-                # 出现人机验证时把 Edge 窗口置前，方便用户手动完成验证
+                # 出现人机验证时把后台隐藏的 Edge 窗口恢复到屏幕中央并置前，方便用户手动完成验证
                 fronted = True
-                try:
-                    self._page.bring_to_front()
-                except Exception:
-                    pass
+                self._reveal_browser_window("首页出现人机验证")
             time.sleep(1.5)
         return self._page_ready()
 
@@ -824,6 +920,8 @@ class BrowserWorker(QThread):
             }
             self._write_settings()
             self._close_login_page()
+            # 登录成功：后台隐藏模式重新收起 Edge 窗口
+            self._hide_browser_window()
             if emit:
                 self.login_changed.emit(status)
             return status
@@ -856,8 +954,11 @@ class BrowserWorker(QThread):
             if exc.kind in ("challenge", "rate_limit", "forbidden", "browser", "network"):
                 self.notice.emit({"kind": exc.kind, "message": exc.message})
 
-    def _open_login_page_once(self, reload: bool = False) -> None:
-        """在当前 Edge 上下文中打开（或置前/重新加载）ArtStation 登录页。"""
+    def _open_login_page_once(self, reload: bool = False, reveal: bool = True) -> None:
+        """在当前 Edge 上下文中打开（或置前/重新加载）ArtStation 登录页。
+
+        reveal=False 时保持后台隐藏（用于软件内登录表单提交：验证通过前不弹窗口）。
+        """
         if self._context is None:
             raise ApiError("browser", "浏览器尚未启动。")
         if self._login_page is None or self._login_page.is_closed():
@@ -875,10 +976,8 @@ class BrowserWorker(QThread):
                     "network",
                     f"重新加载登录页失败：无法连接 ArtStation（{self._last_nav_error or '网络异常'}）。请检查网络后重试。",
                 )
-        try:
-            self._login_page.bring_to_front()
-        except Exception:
-            pass
+        if reveal:
+            self._reveal_browser_window("打开登录页")
 
     def _job_open_login(self, payload: dict[str, Any]) -> None:
         reload = bool(payload.get("reload"))
@@ -903,12 +1002,12 @@ class BrowserWorker(QThread):
                 self._open_login_page_once(reload=reload)
             if reload:
                 message = (
-                    "已重新加载 Edge 登录页。请在 Edge 窗口中完成登录（包括可能出现的“One more step”人机验证），"
+                    "已重新加载 Edge 登录页并显示 Edge 窗口。请在窗口中完成登录（包括可能出现的“One more step”人机验证），"
                     "然后点击“检测登录状态”。"
                 )
             else:
                 message = (
-                    "已在 Edge 中打开 ArtStation 登录页。请在 Edge 里手动完成登录"
+                    "已在 Edge 窗口中打开 ArtStation 登录页（后台浏览器窗口已为你恢复显示）。请在 Edge 里手动完成登录"
                     "（若出现“One more step”人机验证，需要你在 Edge 窗口中完成），然后点击“检测登录状态”。"
                 )
             self.login_action.emit({"action": "open_login", "ok": True, "message": message})
@@ -925,6 +1024,369 @@ class BrowserWorker(QThread):
             else:
                 message = f"打开登录页失败：{self._friendly_error(exc)}"
             self.login_action.emit({"action": "open_login", "ok": False, "message": message})
+
+    # ------------------------------------------------------------------ 普通 Edge 窗口登录（推荐）
+    def _shutdown_context_for_clean_login(self) -> None:
+        """关闭 Playwright 驱动的后台 Edge，释放配置目录锁，供普通 Edge 窗口用同一配置目录登录。"""
+        self._close_login_page()
+        try:
+            if self._cdp is not None:
+                self._cdp.detach()
+        except Exception:
+            pass
+        self._cdp = None
+        try:
+            if self._context is not None:
+                self._context.close()
+        except Exception:
+            log.warning("关闭后台浏览器上下文失败", exc_info=True)
+        self._context = None
+        self._page = None
+        self._hwnd = None
+        self._window_hidden = False
+        try:
+            if self._pw is not None:
+                self._pw.stop()
+        except Exception:
+            log.warning("停止 Playwright 失败", exc_info=True)
+        self._pw = None
+        self._public_token = None
+
+    def _terminate_clean_login(self) -> None:
+        """关闭“普通 Edge 登录窗口”进程树，并等待配置目录锁释放。"""
+        proc = self._clean_login_proc
+        self._clean_login_proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                if os.name == "nt":
+                    # 先发送普通关闭请求（等价于用户点窗口关闭），超时再强制结束进程树
+                    try:
+                        subprocess.run(["taskkill", "/PID", str(proc.pid)], capture_output=True, timeout=15)
+                    except Exception:
+                        pass
+                try:
+                    proc.wait(timeout=6)
+                except Exception:
+                    try:
+                        if os.name == "nt":
+                            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True, timeout=20)
+                        else:
+                            proc.kill()
+                        proc.wait(timeout=5)
+                    except Exception:
+                        log.warning("结束普通 Edge 登录窗口失败（pid=%s）", proc.pid, exc_info=True)
+        except Exception:
+            log.warning("关闭普通 Edge 登录窗口失败", exc_info=True)
+        time.sleep(0.8)
+
+    def _job_browser_login(self, payload: dict[str, Any]) -> None:
+        """推荐登录方式：用同一配置目录打开一个普通（非自动化）Edge 窗口由用户登录，随后自动接管会话。"""
+        timeout = float(payload.get("timeout") or max(self.login_timeout * 4, 600.0))
+
+        def fail(message: str) -> None:
+            log.info("普通窗口登录未完成：%s", message)
+            self.login_action.emit({"action": "browser_login", "ok": False, "message": message})
+
+        try:
+            exe = window_control.find_browser_executable()
+            if not exe:
+                fail("未找到 Microsoft Edge 或 Chrome 可执行文件，无法打开普通登录窗口。")
+                return
+            self._profile_dir.mkdir(parents=True, exist_ok=True)
+            # 先关闭后台自动化 Edge，释放配置目录（同一目录不能同时被两个浏览器进程使用）
+            self._shutdown_context_for_clean_login()
+            self._clean_login_finish.clear()
+            # 显式指定屏幕内位置：配置目录里可能保存着后台窗口的屏幕外坐标（-32000），不能让它继承
+            pos_x, pos_y = window_control.centered_window_position(1380, 920)
+            args = [
+                exe,
+                f"--user-data-dir={self._profile_dir}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-mode",
+                "--window-size=1380,920",
+                f"--window-position={pos_x},{pos_y}",
+                LOGIN_URL,
+            ]
+            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+            proc = subprocess.Popen(
+                args,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+            self._clean_login_proc = proc
+            log.info("已打开普通 Edge 登录窗口（pid=%s，配置目录：%s）", proc.pid, self._profile_dir)
+            self.login_action.emit(
+                {
+                    "action": "login_prompt",
+                    "ok": True,
+                    "stage": "clean_window",
+                    "message": "已打开普通 Edge 窗口（不带自动化特征，风控概率最低）。请在该窗口中输入账号密码并完成可能的人机验证（One more step）；登录成功后关闭该 Edge 窗口，或点击下方“登录完成，检测并接管”，软件会自动检测并接管登录状态…",
+                }
+            )
+            closed_by_user = False
+            deadline = time.time() + timeout
+            while time.time() < deadline and not self._stop_event.is_set():
+                if proc.poll() is not None:
+                    closed_by_user = True
+                    break
+                if self._clean_login_finish.is_set():
+                    break
+                time.sleep(0.8)
+            if self._stop_event.is_set():
+                self._terminate_clean_login()
+                return
+            timed_out = not closed_by_user and not self._clean_login_finish.is_set()
+            if closed_by_user:
+                log.info("用户已关闭普通 Edge 登录窗口，开始接管检测")
+            self._terminate_clean_login()
+            self._clean_login_finish.clear()
+            # 用同一配置目录重新启动后台隐藏的 Playwright Edge，接管登录会话
+            self._restart_browser("普通窗口登录结束，重新接管")
+            if not self._browser_alive():
+                fail("登录窗口已关闭，但后台浏览器重新启动失败。请稍后点击“检测登录状态”或重试。")
+                return
+            self._ensure_ready()
+            status = self._check_login_internal(initial=False, emit=True)
+            self._hide_browser_window()
+            if status.get("logged_in"):
+                log.info("普通窗口登录成功，已接管会话")
+                self.login_action.emit(
+                    {
+                        "action": "browser_login",
+                        "ok": True,
+                        "status": status,
+                        "message": "登录成功，会话已保存到工具独立 Edge 配置（下次启动自动复用，无需重复登录）。",
+                    }
+                )
+            elif timed_out:
+                fail("等待超时，未检测到登录状态。请重新点击“普通 Edge 窗口登录（推荐）”，在窗口中完成登录后再关闭窗口。")
+            else:
+                fail("未检测到登录状态。请确认已在普通 Edge 窗口中完成登录（包括可能的人机验证）后重试；也可再次点击“普通 Edge 窗口登录（推荐）”。")
+        except ApiError as exc:
+            fail(exc.message)
+        except Exception as exc:
+            log.warning("普通窗口登录失败: %s", self._friendly_error(exc), exc_info=True)
+            fail(f"普通窗口登录失败：{self._friendly_error(exc)}")
+
+    # ------------------------------------------------------------------ 软件内账号登录
+    @staticmethod
+    def _login_has_form(page) -> bool:
+        try:
+            return page.locator("#user_email").count() > 0 and page.locator("#user_password").count() > 0
+        except Exception:
+            return False
+
+    def _login_page_stage(self, page) -> tuple[str, str]:
+        """判断登录标签页当前所处的阶段：form / challenge / 2fa / otp / error / unknown。"""
+        try:
+            url = page.url or ""
+        except Exception:
+            url = ""
+        try:
+            info = page.evaluate(
+                """() => {
+                  const out = {challenge: false, text: ''};
+                  const root = document.getElementById('talon_container_artstation_prod');
+                  if (root) {
+                    const cs = getComputedStyle(root);
+                    const r = root.getBoundingClientRect();
+                    out.challenge = cs.display !== 'none' && cs.visibility !== 'hidden'
+                      && parseFloat(cs.opacity || '1') > 0.1 && r.width > 50 && r.height > 50;
+                  }
+                  out.text = (document.body ? document.body.innerText : '').slice(0, 4000);
+                  return out;
+                }"""
+            )
+        except Exception:
+            info = {"challenge": False, "text": ""}
+        text = str(info.get("text") or "")
+        lower = text.lower()
+        if "/2fa" in url:
+            return "2fa", ""
+        if "/otp" in url:
+            return "otp", ""
+        # 登录被风控拒绝时前端会跳回首页并带上 authentication_error 参数
+        if "authentication_error=" in url:
+            code = url.split("authentication_error=", 1)[1].split("&", 1)[0].split("#", 1)[0]
+            return "error", code.strip() or "forbidden_authentication_method"
+        if info.get("challenge") or "one more step" in lower or "complete a security check" in lower or "security check to continue" in lower:
+            return "challenge", ""
+        for msg in (
+            "Invalid email or password",
+            "Too many requests, please try again later",
+            "Captcha token is invalid",
+            "Sign in failed. Reload page and repeat attempt",
+            "Sign in failed",
+            "Something went wrong",
+        ):
+            if msg.lower() in lower:
+                return "error", msg
+        if self._login_has_form(page):
+            return "form", ""
+        return "unknown", ""
+
+    @staticmethod
+    def _login_error_text(detail: str) -> str:
+        detail = (detail or "").strip()
+        if detail == "Invalid email or password":
+            return "登录失败：邮箱或密码不正确，请检查后重试。"
+        if detail.startswith("Too many requests"):
+            return "登录失败：请求过于频繁（HTTP 429），风控已升级，请等待几分钟后再试。"
+        if detail == "Captcha token is invalid":
+            return "登录失败：人机验证令牌无效，请重新尝试。"
+        if "forbidden_authentication_method" in detail:
+            return "登录失败：ArtStation 风控拒绝了本次自动登录（forbidden_authentication_method）。请改用“普通 Edge 窗口登录（推荐）”，在普通窗口中完成登录。"
+        if detail.startswith("Sign in failed"):
+            return "登录失败：ArtStation 风控校验未通过（Sign in failed）。请改用“普通 Edge 窗口登录（推荐）”，在普通窗口中完成登录。"
+        return f"登录失败：{detail or '未知错误'}。请稍后重试，或改用“普通 Edge 窗口登录（推荐）”。"
+
+    def _login_session_status(self) -> dict[str, Any]:
+        try:
+            res = self._fetch_raw("GET", "/api/v2/auth/user_data.json", headers={"Accept": "application/json"})
+            data = self._parse_response(res, "检测登录状态")
+            return parse_user_status(data)
+        except ApiError:
+            return parse_user_status(None)
+
+    def _job_password_login(self, payload: dict[str, Any]) -> None:
+        """软件内账号登录：在后台登录标签页填入邮箱/密码并提交。
+
+        密码只写入工具专用 Edge 的登录页表单，不会被记录、保存或上传到其他位置。
+        ArtStation/Epic 的 Talon(hCaptcha) 人机验证、两步验证必须由真人在弹窗中完成，工具不绕过。
+        """
+        email = str(payload.get("email") or "").strip()
+        password = str(payload.get("password") or "")
+        timeout = float(payload.get("timeout") or self.login_timeout)
+
+        def fail(message: str) -> None:
+            log.info("软件内登录未完成：%s", message)
+            self.login_action.emit({"action": "password_login", "ok": False, "message": message})
+
+        if not email or not password:
+            fail("请输入 ArtStation 账号邮箱和密码。")
+            return
+        if "@" not in email or "." not in email.rsplit("@", 1)[-1]:
+            fail("邮箱格式不正确，请输入注册 ArtStation 时使用的邮箱地址。")
+            return
+        try:
+            if not self._browser_alive():
+                self._restart_browser("账号登录前发现浏览器已关闭")
+                if not self._browser_alive():
+                    fail("浏览器尚未就绪，且自动重新启动失败。请稍后重试。")
+                    return
+            self._ensure_ready()
+            # 在后台登录标签页打开全新登录页（不弹窗口）
+            self._open_login_page_once(reload=True, reveal=False)
+            page = self._login_page
+            if page is None:
+                fail("无法打开 ArtStation 登录页。")
+                return
+
+            # 等待登录表单渲染；若登录页本身先出现人机验证，则弹窗让用户完成
+            prompted = ""
+            deadline = time.time() + 45
+            while time.time() < deadline and not self._stop_event.is_set():
+                stage, _detail = self._login_page_stage(page)
+                if stage == "form":
+                    break
+                if stage == "challenge" and prompted != "page_challenge":
+                    prompted = "page_challenge"
+                    self._reveal_browser_window("登录页出现人机验证")
+                    self.login_action.emit(
+                        {
+                            "action": "login_prompt",
+                            "ok": True,
+                            "stage": "page_challenge",
+                            "message": "登录页要求先完成人机验证：请在已弹出的 Edge 窗口中完成验证，工具会自动继续提交登录…",
+                        }
+                    )
+                time.sleep(0.6)
+            if not self._login_has_form(page):
+                fail("未能打开 ArtStation 登录表单（可能遇到人机验证或网络异常）。请重试，或改用“普通 Edge 窗口登录（推荐）”。")
+                return
+
+            try:
+                page.fill("#user_email", email)
+                page.fill("#user_password", password)
+                page.click(".btn-signin")
+            except Exception as exc:
+                log.warning("提交登录表单失败: %s", self._friendly_error(exc))
+                fail("提交登录失败：登录页可能已变化，请改用“普通 Edge 窗口登录（推荐）”。")
+                return
+            password = ""  # 提交后不再保留明文
+            self.login_action.emit(
+                {
+                    "action": "login_prompt",
+                    "ok": True,
+                    "stage": "submitting",
+                    "message": "已在后台提交账号，正在等待 ArtStation 响应…",
+                }
+            )
+
+            deadline = time.time() + timeout
+            while time.time() < deadline and not self._stop_event.is_set():
+                if not self._browser_alive():
+                    fail("Edge 窗口已被关闭，登录中断。请重试。")
+                    return
+                if self._login_session_status().get("logged_in"):
+                    log.info("软件内登录成功")
+                    self._close_login_page()
+                    status = self._check_login_internal(initial=False, emit=True)
+                    self._hide_browser_window()
+                    self.login_action.emit(
+                        {
+                            "action": "password_login",
+                            "ok": True,
+                            "status": status,
+                            "message": "登录成功，会话已保存到工具独立 Edge 配置（下次启动自动复用，无需重复登录）。",
+                        }
+                    )
+                    return
+                stage, detail = self._login_page_stage(page)
+                if stage == "challenge" and prompted != "challenge":
+                    prompted = "challenge"
+                    self._reveal_browser_window("登录需要完成人机验证")
+                    self.login_action.emit(
+                        {
+                            "action": "login_prompt",
+                            "ok": True,
+                            "stage": "challenge",
+                            "message": "已在后台提交账号。ArtStation 要求人机验证（One more step）：请在已弹出的 Edge 窗口中完成安全验证，完成后工具会自动继续登录…",
+                        }
+                    )
+                elif stage in ("2fa", "otp") and prompted != stage:
+                    prompted = stage
+                    self._reveal_browser_window("登录需要两步验证")
+                    if stage == "2fa":
+                        message = "需要两步验证：请在已弹出的 Edge 窗口中输入身份验证器的动态验证码，完成后工具会自动继续登录…"
+                    else:
+                        message = "需要邮箱验证码：请在已弹出的 Edge 窗口中输入发送到邮箱的验证码，完成后工具会自动继续登录…"
+                    self.login_action.emit(
+                        {"action": "login_prompt", "ok": True, "stage": stage, "message": message}
+                    )
+                elif stage == "error":
+                    self._hide_browser_window()
+                    log.info("软件内登录被拒绝（%s）", detail)
+                    self.login_action.emit(
+                        {"action": "password_login", "ok": False, "message": self._login_error_text(detail)}
+                    )
+                    return
+                time.sleep(1.5)
+            if self._stop_event.is_set():
+                return
+            fail(
+                "登录未完成：等待超时。若 Edge 窗口中仍在要求验证，请完成后点击“检测登录状态”；自动登录容易被风控拦截，建议改用“普通 Edge 窗口登录（推荐）”。"
+            )
+        except ApiError as exc:
+            fail(exc.message)
+        except Exception as exc:
+            log.warning("账号登录失败: %s", self._friendly_error(exc), exc_info=True)
+            fail(f"登录失败：{self._friendly_error(exc)}")
 
     def _job_logout(self, payload: dict[str, Any]) -> None:
         try:
@@ -949,6 +1411,7 @@ class BrowserWorker(QThread):
                     self.login_changed.emit(parse_user_status(None))
             else:
                 self.login_changed.emit(parse_user_status(None))
+            self._hide_browser_window()
             self.login_action.emit(
                 {
                     "action": "logout",

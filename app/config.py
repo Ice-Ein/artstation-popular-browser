@@ -41,10 +41,14 @@ API_MAX_PAGE_PRODUCT = 10_000
 MIN_YEAR = 2000
 DEFAULT_BROWSER_CHANNEL = os.environ.get("ARTSTATION_BROWSER", "msedge").strip() or "msedge"
 
+# 默认让工具专用 Edge 在后台隐藏运行（不弹出窗口）；需要调试时可设环境变量 ARTSTATION_SHOW_BROWSER=1 强制显示窗口。
+SHOW_BROWSER_WINDOW = os.environ.get("ARTSTATION_SHOW_BROWSER", "").strip().lower() in ("1", "true", "yes", "on")
+HIDE_BROWSER_WINDOW = not SHOW_BROWSER_WINDOW
 
-def profile_dir_for(channel: str) -> Path:
+
+def profile_dir_for(channel: str, root: Path | None = None) -> Path:
     """应用专用浏览器配置目录（不复用系统 Edge 配置）。"""
-    return DATA_DIR / f"{channel}_profile"
+    return (root or DATA_DIR) / f"{channel}_profile"
 
 
 def image_cache_path(url: str, cache_dir: Path | None = None) -> Path:

@@ -384,6 +384,32 @@ QLabel#StatPillAccent {{
     font-size: 12px;
     font-weight: 600;
 }}
+QLineEdit#LoginInput {{
+    background: #14171d;
+    color: #f2f4f7;
+    border: 1px solid #2c313c;
+    border-radius: 8px;
+    padding: 8px 12px;
+    min-height: 20px;
+    selection-background-color: #1e3a48;
+    selection-color: #ffffff;
+}}
+QLineEdit#LoginInput:hover {{
+    border-color: #3a4352;
+}}
+QLineEdit#LoginInput:focus {{
+    border-color: {ACCENT};
+}}
+QLineEdit#LoginInput:disabled {{
+    color: #5e6674;
+    background: #101216;
+    border-color: #22262e;
+}}
+QLabel#FieldLabel {{
+    font-size: 12px;
+    color: #9aa3b2;
+    font-weight: 600;
+}}
 QLabel#DialogTitle {{
     font-size: 20px;
     font-weight: 700;
