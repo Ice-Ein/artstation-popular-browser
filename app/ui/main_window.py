@@ -350,13 +350,22 @@ class MainWindow(QMainWindow):
         blocked = payload.get("blocked_kind")
         if blocked:
             message = payload.get("message") or "ArtStation 返回了访问限制页面。"
-            self._set_status("已暂停：需要完成人机验证", busy=False)
-            self._show_placeholder(
-                "需要完成人机验证",
-                "已暂停连接 ArtStation，不会尝试绕过验证。请在弹出的 Edge 窗口中完成安全验证（例如点击/勾选验证框），页面进入 ArtStation 后点击“重试”。",
-                "重试",
-                lambda: self.worker.submit("retry_ready"),
-            )
+            if blocked == "challenge":
+                self._set_status("已暂停：需要完成人机验证", busy=False)
+                self._show_placeholder(
+                    "需要完成人机验证",
+                    "已暂停连接 ArtStation，不会尝试绕过验证。请在弹出的 Edge 窗口中完成安全验证（例如点击/勾选验证框），页面进入 ArtStation 后点击“重试”。",
+                    "重试",
+                    lambda: self.worker.submit("retry_ready"),
+                )
+            else:
+                self._set_status("已暂停：无法连接 ArtStation", busy=False)
+                self._show_placeholder(
+                    "无法连接 ArtStation",
+                    f"{message}",
+                    "重试",
+                    lambda: self.worker.submit("retry_ready"),
+                )
             self._show_access_dialog(
                 blocked,
                 message,

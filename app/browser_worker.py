@@ -143,6 +143,7 @@ class BrowserWorker(QThread):
         self._expired_notified = False
         self._current_channel = channel
         self._profile_dir = profile_dir_for(channel)
+        self._last_nav_error = ""
 
     # ------------------------------------------------------------------ 队列
     def submit(self, kind: str, **payload: Any) -> None:
@@ -198,9 +199,10 @@ class BrowserWorker(QThread):
                 log.error("启动浏览器失败: %s", exc, exc_info=True)
                 self.browser_failed.emit(str(exc))
                 return
+            blocked_kind = None
+            blocked_message = ""
             if not ready:
-                blocked_kind = "challenge"
-                blocked_message = "ArtStation 返回了人机验证页面。请在 Edge 窗口中完成验证后重试。"
+                blocked_kind, blocked_message = self._not_ready_info()
             self.browser_ready.emit(
                 {
                     "browser": "Microsoft Edge" if self._current_channel == "msedge" else "Google Chrome（备用）",
@@ -443,14 +445,16 @@ class BrowserWorker(QThread):
     # ------------------------------------------------------------------ 页面就绪/挑战检测
     @staticmethod
     def _is_closed_error(exc: BaseException) -> bool:
-        """判断异常是否因为 Edge 窗口/页面/上下文被关闭。"""
+        """判断异常是否因为 Edge 窗口/页面/上下文被关闭（注意排除 net::ERR_* 网络错误）。"""
         text = str(exc).lower()
+        # net::ERR_CONNECTION_CLOSED 等是网络层错误，不是浏览器窗口被关闭
+        if "net::err_" in text:
+            return False
         return (
             "has been closed" in text
             or "target closed" in text
             or "browser has disconnected" in text
             or "browser has been closed" in text
-            or "connection closed" in text
         )
 
     @staticmethod
@@ -548,22 +552,30 @@ class BrowserWorker(QThread):
             body = ""
         return _looks_like_challenge(title) or _looks_like_challenge(body)
 
+    def _navigate(self, page, url: str, attempts: int = 3) -> bool:
+        """打开页面；网络被重置/超时等临时错误自动重试，窗口被关闭等错误直接抛出。"""
+        self._last_nav_error = ""
+        for i in range(max(1, attempts)):
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=45000)
+                return True
+            except Exception as exc:
+                if self._is_closed_error(exc):
+                    raise
+                self._last_nav_error = self._friendly_error(exc)
+                log.warning("打开页面 %s 异常（第 %d/%d 次）: %s", url, i + 1, attempts, self._last_nav_error)
+                if i < attempts - 1:
+                    time.sleep(1.5)
+        return False
+
     def _goto_home(self) -> bool:
         """打开 ArtStation 首页；如遇 Cloudflare 验证，仅等待用户完成，不尝试绕过。"""
         if self._page is None:
             return False
         if self._page_ready():
             return True
-        try:
-            current_url = self._page.url or ""
-        except Exception:
-            current_url = ""
-        if not (current_url.startswith(BASE_URL) and self._page_shows_challenge()):
-            # 已经在展示验证页时不重新加载，避免重置用户正在完成的验证
-            try:
-                self._page.goto(HOME_URL, wait_until="domcontentloaded", timeout=45000)
-            except Exception as exc:
-                log.warning("打开 ArtStation 首页异常: %s", exc)
+        # 重新打开首页：若验证页挂件未加载/卡住，重试时重新加载可让其重新渲染
+        self._navigate(self._page, HOME_URL)
         deadline = time.time() + 35
         fronted = False
         while time.time() < deadline:
@@ -581,6 +593,13 @@ class BrowserWorker(QThread):
             time.sleep(1.5)
         return self._page_ready()
 
+    def _not_ready_info(self) -> tuple[str, str]:
+        """首页未就绪时区分“人机验证”和“网络连接异常”，用于界面提示。"""
+        if self._page_shows_challenge():
+            return "challenge", "ArtStation 返回了人机验证页面。请在 Edge 窗口中完成验证后点击“重试”。"
+        detail = f"（{self._last_nav_error}）" if self._last_nav_error else ""
+        return "network", f"无法连接 ArtStation{detail}。请检查网络连接后点击“重试”。"
+
     def _ensure_ready(self) -> None:
         if not self._browser_alive():
             # 用户关闭了工具打开的 Edge 窗口：自动重新启动（同一配置目录，登录会话保留）
@@ -593,10 +612,16 @@ class BrowserWorker(QThread):
         if self._page_ready():
             return
         if not self._goto_home():
+            if self._page_shows_challenge():
+                raise ApiError(
+                    "challenge",
+                    "ArtStation 返回了人机验证或访问限制页面。已暂停操作，不会尝试绕过；请在 Edge 窗口中完成验证后重试。",
+                    403,
+                )
+            detail = f"（{self._last_nav_error}）" if self._last_nav_error else ""
             raise ApiError(
-                "challenge",
-                "ArtStation 返回了人机验证或访问限制页面。已暂停操作，不会尝试绕过；请在 Edge 窗口中完成验证后重试。",
-                403,
+                "network",
+                f"无法连接 ArtStation{detail}。已暂停操作，请检查网络后点击“重试”。",
             )
 
     # ------------------------------------------------------------------ 接口请求
@@ -827,7 +852,7 @@ class BrowserWorker(QThread):
             self.login_action.emit({"action": "check_login", "ok": True, "status": status, "message": ""})
         except ApiError as exc:
             self.login_action.emit({"action": "check_login", "ok": False, "message": exc.message})
-            if exc.kind in ("challenge", "rate_limit", "forbidden", "browser"):
+            if exc.kind in ("challenge", "rate_limit", "forbidden", "browser", "network"):
                 self.notice.emit({"kind": exc.kind, "message": exc.message})
 
     def _open_login_page_once(self) -> None:
@@ -837,7 +862,11 @@ class BrowserWorker(QThread):
         if self._login_page is None or self._login_page.is_closed():
             self._login_page = self._context.new_page()
             self._login_page.set_default_timeout(45000)
-            self._login_page.goto(LOGIN_URL, wait_until="domcontentloaded", timeout=45000)
+            if not self._navigate(self._login_page, LOGIN_URL):
+                raise ApiError(
+                    "network",
+                    f"打开登录页失败：无法连接 ArtStation（{self._last_nav_error or '网络异常'}）。请检查网络后重试。",
+                )
         else:
             self._login_page.bring_to_front()
 
@@ -920,8 +949,10 @@ class BrowserWorker(QThread):
         if not self._browser_alive():
             self._restart_browser("重试连接前发现 Edge 窗口已关闭")
         ready = self._goto_home()
-        blocked_kind = None if ready else "challenge"
-        message = "" if ready else "仍检测到人机验证页面。请先在 Edge 窗口中完成验证，再重试。"
+        if ready:
+            blocked_kind, message = None, ""
+        else:
+            blocked_kind, message = self._not_ready_info()
         self.browser_ready.emit(
             {
                 "browser": "Microsoft Edge" if self._current_channel == "msedge" else "Google Chrome（备用）",
@@ -956,7 +987,7 @@ class BrowserWorker(QThread):
             try:
                 self._check_login_internal(initial=False, emit=True)
             except ApiError as exc:
-                if exc.kind in ("challenge", "rate_limit", "forbidden", "browser"):
+                if exc.kind in ("challenge", "rate_limit", "forbidden", "browser", "network"):
                     raise
                 log.warning("加载前登录检测失败（继续以公共接口加载）: %s", exc.message)
 
@@ -1039,7 +1070,7 @@ class BrowserWorker(QThread):
                     try:
                         raw_detail = self._fetch_project_detail(base.hash_id)
                     except ApiError as exc:
-                        if exc.kind in ("challenge", "rate_limit", "auth", "forbidden", "browser"):
+                        if exc.kind in ("challenge", "rate_limit", "auth", "forbidden", "browser", "network"):
                             self.page_failed.emit(
                                 {
                                     "load_id": load_id,

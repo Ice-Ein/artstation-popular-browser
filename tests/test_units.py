@@ -261,6 +261,34 @@ def test_page_ready_challenge() -> None:
     w._page = None
     check(w._page_ready() is False, "页面为空时不应判定为已就绪")
 
+    # 网络错误不能被误判为“Edge 窗口被关闭”
+    check(
+        BrowserWorker._is_closed_error(
+            Exception("Page.goto: net::ERR_CONNECTION_CLOSED at https://www.artstation.com/users/sign_in")
+        )
+        is False,
+        "net::ERR_CONNECTION_CLOSED 被误判为 Edge 窗口被关闭",
+    )
+    check(
+        BrowserWorker._is_closed_error(Exception("Page.goto: Target page, context or browser has been closed")) is True,
+        "真正的窗口关闭错误未被识别",
+    )
+    check(BrowserWorker._is_closed_error(Exception("Target closed")) is True, "Target closed 未被识别")
+
+    # 未就绪原因：验证页 vs 网络错误
+    w = BrowserWorker()
+    w._page = _FakePage(
+        "https://www.artstation.com/",
+        "Just a moment...",
+        "One more step. Please complete a security check to continue",
+    )
+    kind, _msg = w._not_ready_info()
+    check(kind == "challenge", f"验证页应返回 challenge，实际 {kind}")
+    w._page = _FakePage("about:blank", "", "")
+    w._last_nav_error = "Page.goto: net::ERR_CONNECTION_CLOSED at https://www.artstation.com/"
+    kind, msg = w._not_ready_info()
+    check(kind == "network" and "ERR_CONNECTION_CLOSED" in msg, f"网络错误应返回 network 并带原因，实际 {kind} / {msg}")
+
 
 for fn in (test_parse_response, test_user_status, test_years, test_detail_parsing, test_sanitize, test_cache, test_page_ready_challenge):
     try:

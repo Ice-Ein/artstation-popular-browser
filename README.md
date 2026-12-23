@@ -133,7 +133,8 @@ python main.py
 
 | 情况 | 处理 |
 | --- | --- |
-| Cloudflare 人机验证（含新版 “One more step / Please complete a security check to continue” 页面，或接口 403 挑战页） | 暂停并弹窗提示，同时把 Edge 窗口置前；请在该窗口中手动完成安全验证（例如点击/勾选验证框，或按页面提示操作），页面进入 ArtStation 后点击“重试”；不尝试绕过 |
+| Cloudflare 人机验证（含新版 “One more step / Please complete a security check to continue” 页面，或接口 403 挑战页） | 暂停并弹窗提示，同时把 Edge 窗口置前；请在该窗口中手动完成安全验证（例如点击/勾选验证框，或按页面提示操作），页面进入 ArtStation 后点击“重试”；不尝试绕过。若验证挂件显示为空白框，点击“重试”会重新加载验证页 |
+| 网络连接被重置/超时（如 `net::ERR_CONNECTION_CLOSED`） | 打开页面时自动重试最多 3 次（间隔 1.5 秒）；仍失败则暂停并提示检查网络后点击“重试”，不会误判为“Edge 窗口被关闭”，也不会高频重试 |
 | HTTP 429 请求过于频繁 | 立即暂停当前加载并提示等待几分钟后重试；不自动重试 |
 | HTTP 403 访问被拒绝 | 暂停并提示稍后重试 |
 | HTTP 401 需要登录 | 提示重新登录 |

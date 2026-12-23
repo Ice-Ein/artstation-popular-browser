@@ -218,6 +218,7 @@ class AccessNoticeDialog(QDialog):
         "browser": "浏览器请求异常",
         "api_limit": "已达到接口分页上限",
         "api": "ArtStation 接口异常",
+        "network": "无法连接 ArtStation",
     }
 
     HINTS = {
@@ -228,6 +229,7 @@ class AccessNoticeDialog(QDialog):
         "browser": "请确认 Edge 窗口仍然打开且网络正常，然后重试。",
         "api_limit": "ArtStation 搜索接口限制 page × per_page ≤ 10000。本工具每页 24 件，因此最多可继续加载到约 9,984 件；这不是本地人为设置的上限。",
         "api": "ArtStation 服务可能暂时不可用，请稍后重试。",
+        "network": "网络连接被重置或超时（例如 net::ERR_CONNECTION_CLOSED）。请检查网络/代理后点击“重试”；工具不会高频重试。",
     }
 
     def __init__(self, parent, kind: str, message: str, title: Optional[str] = None) -> None:
@@ -253,12 +255,13 @@ class AccessNoticeDialog(QDialog):
 
         hint_text = self.HINTS.get(kind, "")
         if hint_text:
+            warn_kinds = ("challenge", "rate_limit", "auth", "api_limit", "network")
             hint_box = QFrame(self)
-            hint_box.setObjectName("NoticeBoxWarning" if kind in ("challenge", "rate_limit", "auth", "api_limit") else "NoticeBox")
+            hint_box.setObjectName("NoticeBoxWarning" if kind in warn_kinds else "NoticeBox")
             hint_layout = QHBoxLayout(hint_box)
             hint_layout.setContentsMargins(14, 11, 14, 11)
             hint = QLabel(hint_text, hint_box)
-            hint.setObjectName("WarningLabel" if kind in ("challenge", "rate_limit", "auth", "api_limit") else "DialogStatus")
+            hint.setObjectName("WarningLabel" if kind in warn_kinds else "DialogStatus")
             hint.setWordWrap(True)
             hint_layout.addWidget(hint, 1)
             root.addWidget(hint_box)
